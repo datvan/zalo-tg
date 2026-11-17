@@ -1,0 +1,1 @@
+{"type":"event","state":{"bridge":"online","telegram":"online","zalo":"online","users":2,"topics":3,"version":"1.0.fixture","phase":"RUNNING","events":[]},"event":{"time":"12:00","label":"ZALO","message":"fixture","tone":"success"}}

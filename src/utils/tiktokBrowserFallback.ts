@@ -1,3 +1,4 @@
+import { jobFetch as fetch, bindPageToJob } from './jobContext.js';
 ﻿import { createWriteStream } from 'fs';
 import { Readable } from 'stream';
 import puppeteer from 'puppeteer';
@@ -31,8 +32,10 @@ export async function downloadTikTokViaBrowser(url: string, outPath: string): Pr
     headless: true,
     args: ['--no-sandbox', '--disable-setuid-sandbox', '--autoplay-policy=no-user-gesture-required'],
   });
+  let detachJobSignal = () => {};
   try {
     const page = await browser.newPage();
+    detachJobSignal = bindPageToJob(page);
     await page.setUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1');
     await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
     let candidate: string | undefined;
@@ -64,6 +67,7 @@ export async function downloadTikTokViaBrowser(url: string, outPath: string): Pr
     console.warn(`[SocialVideo] TikTok browser fallback video URL found; candidates=${seen.length}`);
     await downloadWithFetch(candidate, outPath);
   } finally {
+    detachJobSignal();
     await browser.close().catch(() => undefined);
   }
 }

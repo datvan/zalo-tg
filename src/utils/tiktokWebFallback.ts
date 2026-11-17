@@ -1,5 +1,5 @@
 import { createWriteStream } from 'fs';
-import { spawn } from 'child_process';
+import { spawn, jobFetch as fetch } from './jobContext.js';
 import { Readable } from 'stream';
 
 export async function fetchText(url: string): Promise<string> {

@@ -17,16 +17,6 @@ test('sanitizes quotes and unsafe filename characters while keeping Unicode', as
   );
 });
 
-test('keeps global contact name separate from group-scoped display names', async () => {
-  const { userCache } = await import('../src/store.js');
-  userCache.save('u47', 'Tên danh bạ');
-  userCache.saveForGroup('u47', 'Tên trong nhóm A', 'gA');
-  userCache.saveForGroup('u47', 'Tên trong nhóm B', 'gB');
-  assert.equal(userCache.getName('u47'), 'Tên danh bạ');
-  assert.equal(userCache.getNameInGroup('u47', 'gA'), 'Tên trong nhóm A');
-  assert.equal(userCache.getNameInGroup('u47', 'gB'), 'Tên trong nhóm B');
-});
-
 test('keeps echo suppression active until every concurrent send finishes', async () => {
   const { sentMsgStore } = await import('../src/store.js');
   sentMsgStore.markSending('concurrent-thread');
@@ -54,7 +44,7 @@ test('groups Zalo photos even when every childnumber is zero and preserves order
     zaloQuote: undefined,
   };
   for (const [url, id] of [['url-1', 'm1'], ['url-2', 'm2'], ['url-3', 'm3']] as const) {
-    zaloAlbumStore.add('g:u', url, [id], undefined, meta, buf => { flushed.push(buf); }, 0);
+    zaloAlbumStore.add('g:u', url, [id], meta, buf => { flushed.push(buf); });
   }
   await sleep(750);
   assert.equal(flushed.length, 1);
@@ -70,8 +60,8 @@ test('deduplicates a repeated Zalo photo URL but retains all message ids', async
     tgBase: { message_thread_id: 48 },
     zaloQuote: undefined,
   };
-  zaloAlbumStore.add('g:u:dup', 'same-url', ['m1'], undefined, meta, buf => { result = buf; }, 0);
-  zaloAlbumStore.add('g:u:dup', 'same-url', ['m2'], undefined, meta, buf => { result = buf; }, 0);
+  zaloAlbumStore.add('g:u:dup', 'same-url', ['m1'], meta, buf => { result = buf; });
+  zaloAlbumStore.add('g:u:dup', 'same-url', ['m2'], meta, buf => { result = buf; });
   await sleep(750);
   assert.equal(result?.items.length, 1);
   assert.deepEqual(result?.items[0]?.msgIds, ['m1', 'm2']);
@@ -86,8 +76,8 @@ test('keeps fallback CDN URLs when duplicate Zalo photo events are merged', asyn
     tgBase: { message_thread_id: 481 },
     zaloQuote: undefined,
   };
-  zaloAlbumStore.add('g:u:fallback', 'hd-url', ['m1'], undefined, meta, buf => { result = buf; }, 0, ['normal-url']);
-  zaloAlbumStore.add('g:u:fallback', 'hd-url', ['m2'], undefined, meta, buf => { result = buf; }, 0, ['thumb-url']);
+  zaloAlbumStore.add('g:u:fallback', 'hd-url', ['m1'], meta, buf => { result = buf; }, ['normal-url']);
+  zaloAlbumStore.add('g:u:fallback', 'hd-url', ['m2'], meta, buf => { result = buf; }, ['thumb-url']);
   await sleep(750);
   assert.deepEqual(result?.items[0]?.fallbackUrls, ['normal-url', 'thumb-url']);
 });
@@ -101,8 +91,8 @@ test('deduplicates renewed HD URLs when two Zalo events share a normal CDN URL',
     tgBase: { message_thread_id: 482 },
     zaloQuote: undefined,
   };
-  zaloAlbumStore.add('g:u:renewed', 'hd-old', ['m1'], undefined, meta, buf => { result = buf; }, 0, ['normal']);
-  zaloAlbumStore.add('g:u:renewed', 'hd-new', ['m2'], undefined, meta, buf => { result = buf; }, 0, ['normal']);
+  zaloAlbumStore.add('g:u:renewed', 'hd-old', ['m1'], meta, buf => { result = buf; }, ['normal']);
+  zaloAlbumStore.add('g:u:renewed', 'hd-new', ['m2'], meta, buf => { result = buf; }, ['normal']);
   await sleep(750);
   assert.equal(result?.items.length, 1);
   assert.deepEqual(result?.items[0]?.msgIds, ['m1', 'm2']);

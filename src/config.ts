@@ -81,5 +81,8 @@ export const config = {
     dmNativeReaction: envFlag('ZALO_DM_NATIVE_REACTION', true),
     excludeThreads: excludeThreads(),
   },
+  socialVideo: {
+    deduplicateLinks: envFlag('SOCIAL_VIDEO_DEDUP_ENABLED', true),
+  },
   dataDir: resolvePath(process.env.DATA_DIR, 'data'),
 } as const;

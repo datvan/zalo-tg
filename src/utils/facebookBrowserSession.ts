@@ -2,6 +2,8 @@ import { mkdirSync, writeFileSync } from 'fs';
 import path from 'path';
 import puppeteer, { type Browser, type Cookie } from 'puppeteer';
 import { markHealth } from '../health.js';
+import { dataPath, positiveEnv } from './paths.js';
+import { readJson, writeJson } from './atomicJson.js';
 
 /**
  * Persistent Chrome profile that carries a real, logged-in Facebook session on disk — replaces
@@ -10,12 +12,12 @@ import { markHealth } from '../health.js';
  * export date). Login once via `scripts/login-facebook-profile.mjs`; Facebook then refreshes the
  * session itself as long as this profile keeps getting used, which the health-check below does.
  */
-export const FB_PROFILE_DIR = process.env.FB_PROFILE_DIR?.trim() || path.resolve(process.cwd(), 'data', 'fb-profile');
+export const FB_PROFILE_DIR = process.env.FB_PROFILE_DIR?.trim() || dataPath('fb-profile');
 
 /** Netscape-format cookie file yt-dlp's `--cookies` flag consumes. Kept fresh by
  * `refreshFacebookCookiesFile()`, exported from the same persistent-profile session. */
 export const FB_NETSCAPE_COOKIES_PATH = process.env.FB_COOKIES_PATH?.trim()
-  || path.resolve(process.cwd(), 'data', 'facebook-cookies.txt');
+  || dataPath('facebook-cookies.txt');
 
 let browserPromise: Promise<Browser> | undefined;
 
@@ -23,7 +25,7 @@ async function launchBrowser(): Promise<Browser> {
   const browser = await puppeteer.launch({
     headless: true,
     userDataDir: FB_PROFILE_DIR,
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--autoplay-policy=no-user-gesture-required', '--disable-dev-shm-usage'],
+    args: ['--no-sandbox', '--disable-setuid-sandbox', '--autoplay-policy=no-user-gesture-required', '--disable-dev-shm-usage', '--restore-last-session'],
   });
   browser.on('disconnected', () => { browserPromise = undefined; });
   return browser;
@@ -75,9 +77,24 @@ export async function facebookCookieHeader(): Promise<string> {
     .join('; ');
 }
 
-/** Facebook's logged-out homepage always renders an email/password login form — a reliable,
- * cheap signal that doesn't depend on guessing localized "please log in" copy. */
-export async function checkFacebookSessionAlive(): Promise<{ alive: boolean; reason?: string }> {
+/** Earliest explicit expiry of Facebook login cookies; session-only cookies have no deadline. */
+export function facebookSessionExpiresAt(cookies: Pick<Cookie, 'name' | 'domain' | 'expires' | 'session'>[]): string | undefined {
+  const expiries = cookies.filter(c =>
+    (c.domain === 'facebook.com' || c.domain.endsWith('.facebook.com'))
+    && (c.name === 'c_user' || c.name === 'xs')
+    && !c.session && Number.isFinite(c.expires) && c.expires > 0,
+  ).map(c => c.expires * 1000);
+  return expiries.length ? new Date(Math.min(...expiries)).toISOString() : undefined;
+}
+
+/** Facebook's logged-out homepage renders an email/password login form. */
+export type FacebookSessionStatus = 'authenticated' | 'logged-out' | 'checkpoint' | 'unknown';
+export function classifyFacebookSession(input: { url: string; hasLoginForm: boolean; hasLoginCookies: boolean; hasAuthenticatedUi: boolean }): FacebookSessionStatus {
+  if (/checkpoint|challenge/i.test(input.url)) return 'checkpoint';
+  if (input.hasLoginForm || !input.hasLoginCookies) return 'logged-out';
+  return input.hasAuthenticatedUi ? 'authenticated' : 'unknown';
+}
+export async function checkFacebookSessionAlive(): Promise<{ alive: boolean; status: FacebookSessionStatus; reason?: string; expiresAt?: string }> {
   const browser = await getFacebookBrowser();
   const page = await browser.newPage();
   try {
@@ -86,10 +103,11 @@ export async function checkFacebookSessionAlive(): Promise<{ alive: boolean; rea
       hasLoginForm: Boolean(document.querySelector('input[name="email"], input[name="pass"]')),
       title: document.title,
     }));
-    if (state.hasLoginForm) {
-      return { alive: false, reason: `Facebook home page rendered a login form (title="${state.title}") — session expired or logged out.` };
-    }
-    return { alive: true };
+    const cookies = (await browser.cookies()).filter(c => c.domain === 'facebook.com' || c.domain.endsWith('.facebook.com'));
+    const status = classifyFacebookSession({ url: page.url(), hasLoginForm: state.hasLoginForm,
+      hasLoginCookies: cookies.some(c => c.name === 'c_user') && cookies.some(c => c.name === 'xs'),
+      hasAuthenticatedUi: Boolean(await page.$('[role="navigation"], a[href*="/me/"], [aria-label="Your profile"]')) });
+    return { alive: status === 'authenticated', status, reason: status === 'authenticated' ? undefined : `Facebook session: ${status}`, expiresAt: facebookSessionExpiresAt(cookies) };
   } finally {
     await page.close().catch(() => undefined);
   }
@@ -98,33 +116,59 @@ export async function checkFacebookSessionAlive(): Promise<{ alive: boolean; rea
 const DEFAULT_CHECK_INTERVAL_MS = 6 * 60 * 60_000; // 6h — frequent enough to catch a dead session fast, cheap enough to not matter.
 const ALERT_COOLDOWN_MS = 12 * 60 * 60_000; // avoid re-alerting every 6h while the operator hasn't fixed it yet.
 let lastAlertAt = 0;
+let lastExpiryAlertAt = 0;
+const EXPIRY_WARNING_MS = 24 * 60 * 60_000;
 
 /** Runs immediately and then on an interval: confirms the persistent profile's Facebook session
  * still works, keeps yt-dlp's cookie file fresh while it does, and calls `onSessionDead` (rate
  * limited) the moment it stops working — the whole point being to replace "found out a video
  * silently failed" with an explicit, immediate alert. */
-export function startFacebookSessionWatchdog(onSessionDead: (reason: string) => void): void {
+export function startFacebookSessionWatchdog(onSessionDead: (reason: string) => void | Promise<unknown>, onSessionExpiring?: (expiresAt: string) => void | Promise<unknown>): () => void {
+  const alertPath = dataPath('facebook-alert-cooldown.json');
+  const previous = readJson(alertPath, () => ({ lastAlertAt: 0, lastExpiryAlertAt: 0 }));
+  lastAlertAt = previous.lastAlertAt; lastExpiryAlertAt = previous.lastExpiryAlertAt;
+  const persistAlerts = () => writeJson(alertPath, { lastAlertAt, lastExpiryAlertAt });
+  let stopped = false;
+  let running = false;
   const run = async () => {
-    let result: { alive: boolean; reason?: string };
+    if (stopped || running) return;
+    running = true;
     try {
-      result = await checkFacebookSessionAlive();
+      const result = await checkFacebookSessionAlive();
+      if (stopped) return;
+      markHealth({ fbSessionStatus: result.status });
+      if (result.alive) {
+        if (!await refreshFacebookCookiesFile()) throw new Error('Facebook cookie export refused: login cookies missing');
+        markHealth({ fbSessionOk: true, fbSessionCheckedAt: new Date().toISOString(), fbSessionError: undefined, fbSessionExpiresAt: result.expiresAt });
+        const now = Date.now();
+        const remaining = result.expiresAt ? Date.parse(result.expiresAt) - now : Infinity;
+        if (onSessionExpiring && result.expiresAt && remaining > 0 && remaining < EXPIRY_WARNING_MS && now - lastExpiryAlertAt > ALERT_COOLDOWN_MS) {
+          await onSessionExpiring(result.expiresAt);
+          lastExpiryAlertAt = now; persistAlerts();
+        }
+        return;
+      }
+      markHealth({ fbSessionOk: false, fbSessionCheckedAt: new Date().toISOString(), fbSessionError: result.reason });
+      if (result.status === 'unknown') return;
+      console.warn(`[FacebookSession] session dead: ${result.reason}`);
+      const now = Date.now();
+      if (now - lastAlertAt > ALERT_COOLDOWN_MS) {
+        await onSessionDead(result.reason ?? 'unknown');
+        lastAlertAt = now; persistAlerts();
+      }
     } catch (err) {
-      console.warn('[FacebookSession] health-check failed:', err instanceof Error ? err.message : err);
-      return;
-    }
-    if (result.alive) {
-      await refreshFacebookCookiesFile().catch(err => console.warn('[FacebookSession] cookie export failed:', err));
-      markHealth({ fbSessionOk: true, fbSessionCheckedAt: new Date().toISOString(), fbSessionError: undefined });
-      return;
-    }
-    markHealth({ fbSessionOk: false, fbSessionCheckedAt: new Date().toISOString(), fbSessionError: result.reason });
-    console.warn(`[FacebookSession] session dead: ${result.reason}`);
-    const now = Date.now();
-    if (now - lastAlertAt > ALERT_COOLDOWN_MS) {
-      lastAlertAt = now;
-      onSessionDead(result.reason ?? 'unknown');
-    }
+      markHealth({ fbSessionOk: false, fbSessionCheckedAt: new Date().toISOString(), fbSessionError: err instanceof Error ? err.message : String(err) });
+      console.warn('[FacebookSession] check/export failed:', err);
+    } finally { running = false; }
   };
   void run();
-  setInterval(run, Number(process.env.FB_SESSION_CHECK_INTERVAL_MS || DEFAULT_CHECK_INTERVAL_MS)).unref();
+  const timer = setInterval(run, positiveEnv('FB_SESSION_CHECK_INTERVAL_MS', DEFAULT_CHECK_INTERVAL_MS));
+  timer.unref();
+  return () => { stopped = true; clearInterval(timer); };
+}
+
+export async function closeFacebookBrowser(): Promise<void> {
+  const pending = browserPromise;
+  browserPromise = undefined;
+  if (pending) await (await pending).close();
 }

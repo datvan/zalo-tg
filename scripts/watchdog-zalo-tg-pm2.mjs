@@ -1,15 +1,16 @@
+import { recoveryDecision } from '../dist/utils/recoveryPolicy.js';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const dataDir = path.join(root, 'data');
+const dataDir = path.resolve(root, process.env.DATA_DIR || 'data');
 const logPath = path.join(dataDir, 'watchdog-pm2.log');
 const healthPath = path.join(dataDir, 'health.json');
 const app = process.env.ZALO_TG_PM2_APP || 'zalo-tg';
 const maxHealthAgeMs = Number(process.env.WATCHDOG_MAX_HEALTH_AGE_MS || 3 * 60_000);
-const maxJobAgeMs = Number(process.env.WATCHDOG_MAX_JOB_AGE_MS || 5 * 60_000);
+const maxJobAgeMs = Number(process.env.WATCHDOG_MAX_JOB_AGE_MS || (Number(process.env.SOCIAL_JOB_TIMEOUT_MS || 12 * 60_000) + 3 * 60_000));
 const minRestartGapMs = Number(process.env.WATCHDOG_MIN_RESTART_GAP_MS || 2 * 60_000);
 const maxZaloEventAgeMs = Number(process.env.WATCHDOG_MAX_ZALO_EVENT_AGE_MS || 3 * 60 * 60_000);
 const minZaloRuntimeBeforeStaleMs = Number(process.env.WATCHDOG_MIN_ZALO_RUNTIME_BEFORE_STALE_MS || 30 * 60_000);
@@ -34,6 +35,7 @@ function pm2(args) {
     cwd: root,
     encoding: 'utf8',
     windowsHide: true,
+    timeout: 45_000,
   }).trim();
 }
 
@@ -84,7 +86,7 @@ catch (err) { log(`PM2 jlist failed: ${err?.message || err}`); process.exit(2); 
 
 if (!proc) {
   log(`PM2 app missing: ${app}; trying start via pm2 start dist/index.js --name ${app}`);
-  try { pm2(['start', 'dist/index.js', '--name', app]); markRestart(); log('START OK'); } catch (err) { log(`START FAILED: ${err?.message || err}`); process.exitCode = 2; }
+  try { pm2(['start', 'dist/index.js', '--name', app, '--interpreter', process.execPath, '--restart-delay', '5000']); markRestart(); log('START OK'); } catch (err) { log(`START FAILED: ${err?.message || err}`); process.exitCode = 2; }
   process.exit();
 }
 
@@ -113,27 +115,12 @@ const zaloEventAge = ageMs(h.lastZaloEventAt || h.lastZaloToTgSuccessAt);
 const tgActiveAge = Math.min(ageMs(h.lastTelegramUpdateAt), ageMs(h.lastTgToZaloSuccessAt));
 const trafficAge = ageMs(h.lastTrafficAt || h.lastZaloEventAt || h.lastTelegramUpdateAt || h.lastTgToZaloSuccessAt || h.lastZaloToTgSuccessAt);
 const hasZaloEverWorked = !!(h.lastZaloEventAt || h.lastZaloToTgSuccessAt);
-const tgSideActive = Number.isFinite(tgActiveAge) && tgActiveAge <= maxTgActiveAgeMs;
 const hasTelegramEverWorked = !!(h.lastTelegramUpdateAt || h.lastTgToZaloSuccessAt);
-const localHour = new Date().getHours();
-const inActiveHours = activeStartHour <= activeEndHour ? (localHour >= activeStartHour && localHour <= activeEndHour) : (localHour >= activeStartHour || localHour <= activeEndHour);
-const bothDirectionsSilent = hasTelegramEverWorked && hasZaloEverWorked && tgActiveAge > maxBidirectionalSilenceMs && zaloEventAge > maxBidirectionalSilenceMs;
-const zaloWarmEnough = Number.isFinite(zaloStartedAge) && zaloStartedAge >= minZaloRuntimeBeforeStaleMs;
-
-if (zaloWarmEnough && inActiveHours && bothDirectionsSilent) {
-  restart(`bidirectional-half-dead tgActiveAge=${sec(tgActiveAge)} zaloEventAge=${sec(zaloEventAge)} healthAge=${sec(updatedAge)} activeHour=${localHour}`);
-  process.exit();
-}
-
-if (zaloWarmEnough && inActiveHours && trafficAge > maxTrafficSilenceMs) {
-  restart(`bridge-traffic-stale trafficAge=${sec(trafficAge)} healthAge=${sec(updatedAge)} activeHour=${localHour}`);
-  process.exit();
-}
-
-if (hasZaloEverWorked && zaloWarmEnough && tgSideActive && zaloEventAge > maxZaloEventAgeMs) {
-  restart(`zalo-listener-stale zaloEventAge=${sec(zaloEventAge)} tgActiveAge=${sec(tgActiveAge)} startedAge=${sec(zaloStartedAge)}`);
-  process.exit();
-}
+const hasTrafficEverWorked = !!(h.lastTrafficAt || hasZaloEverWorked || hasTelegramEverWorked);
+const tgSideActive = Number.isFinite(tgActiveAge) && tgActiveAge <= maxTgActiveAgeMs;
+const decision = recoveryDecision(h, Date.now(), { maxZaloEventAgeMs, minZaloRuntimeBeforeStaleMs, maxTgActiveAgeMs, maxBidirectionalSilenceMs, maxTrafficSilenceMs, activeStartHour, activeEndHour });
+if (decision?.confirmed) { restart(decision.reason); process.exit(); }
+if (decision) log(`SUSPECT ${decision.reason}; quiet traffic alone does not prove failure`);
 
 if (h.queueRunning && h.currentJobStartedAt) {
   const jobAge = ageMs(h.currentJobStartedAt);

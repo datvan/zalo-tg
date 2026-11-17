@@ -3,7 +3,7 @@ import { rm } from 'fs/promises';
 import { spawn } from 'child_process';
 import path from 'path';
 
-import { cleanTemp, getVideoInfo } from './media.js';
+import { AudioRequiredError, cleanTemp, encodeH265, probeMedia } from './media.js';
 import { SocialVideoMeta } from './socialVideo.js';
 
 const TMP_ROOT = path.join(process.env.TMP || process.env.TEMP || '/tmp', 'zalo-tg-vietsub');
@@ -92,6 +92,8 @@ export async function createVietsubVideo(inputPath: string, meta: SocialVideoMet
   const viSrt = path.join(jobDir, 'source.vi.srt');
   const outPath = path.join(jobDir, 'source.vietsub.mp4');
   try {
+    const probe = await probeMedia(inputPath);
+    if (!probe.audio) throw new AudioRequiredError(inputPath);
     await run(WHISPER_EXE, [inputPath, '-pp', '-o', base, '--standard', '--beep_off', '--max_line_width', '42', '--max_line_count', '2', '-f', 'srt', '-m', 'large-v2', '-l', 'en'], 'Purfview Whisper');
     const cues = parseSrt(enSrt);
     if (!cues.length) throw new Error('Whisper produced empty SRT');
@@ -100,16 +102,16 @@ export async function createVietsubVideo(inputPath: string, meta: SocialVideoMet
     if (report.enCues !== report.viCues || report.exact > 0 || report.mojibake > 0) throw new Error(`Vietsub QA failed: ${JSON.stringify(report)}`);
     writeFileSync(viSrt, '\uFEFF' + buildSrt(cues, vi), 'utf8');
 
-    const size = statSync(inputPath).size;
-    const info = await getVideoInfo(inputPath).catch(() => ({ durationMs: 0, width: 720, height: 1280 }));
-    const sec = Math.max(1, info.durationMs / 1000);
-    const srcKbps = Math.max(900, Math.min(2500, Math.round((size * 8 / sec / 1000) * 1.2)));
-    await run('ffmpeg', [
-      '-y', '-hide_banner', '-i', inputPath,
-      '-vf', `subtitles='${ffSubPath(viSrt)}':force_style='FontName=Arial,FontSize=9,PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BackColour=&H00000000,BorderStyle=3,Outline=1,Shadow=0,MarginV=230,Alignment=2'`,
-      '-c:v', 'h264_nvenc', '-preset', 'p5', '-b:v', `${srcKbps}k`, '-maxrate', `${Math.round(srcKbps * 1.3)}k`, '-bufsize', `${srcKbps * 2}k`,
-      '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', outPath,
-    ], 'ffmpeg burn-in');
+    const encoded = await encodeH265(inputPath, {
+      purpose: 'vietsub',
+      requireAudio: true,
+      probe,
+      videoFilter: `subtitles='${ffSubPath(viSrt)}':force_style='FontName=Arial,FontSize=9,PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BackColour=&H00000000,BorderStyle=3,Outline=1,Shadow=0,MarginV=230,Alignment=2'`,
+      outputPath: outPath,
+      maxOutputBytes: probe.sizeBytes,
+      allowSourceFallback: false,
+    });
+    if (encoded.kind !== 'encoded') throw new Error(`Vietsub encoder returned unexpected result: ${encoded.kind}`);
     void meta;
     return { path: outPath, qa: report };
   } catch (err) {

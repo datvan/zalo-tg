@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/williamcachamwri/zalo-tg/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/williamcachamwri/zalo-tg/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/github/package-json/v/williamcachamwri/zalo-tg?label=version)](https://github.com/williamcachamwri/zalo-tg)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D20.11-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.4-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Last commit](https://img.shields.io/github/last-commit/williamcachamwri/zalo-tg)](https://github.com/williamcachamwri/zalo-tg/commits/main)
 
@@ -25,7 +25,7 @@ The bridge is designed as a single Telegram bot/router with one active Zalo acco
 
 ## Requirements
 
-- Node.js `>=20.11`
+- Node.js `>=22.12`
 - npm
 - Git (required for the curl installer and update flow)
 - Optional: Go `>=1.24` to build the Charmbracelet TUI sidecar
@@ -159,7 +159,7 @@ After the bot starts, send `/login` in the Telegram group or in a private chat w
 | `/addgroup` | Create topics for Zalo groups that do not have a topic yet. |
 | `/group_info` | Show information for the mapped Zalo group in the current topic. |
 | `/group_infoall` | Show the full group-member view when available. |
-| `/history` | Load recent Zalo group history into the current topic. |
+| `/history audit <from> <to>` | Audit social-video links in Zalo group history against local jobs and delivery records. ISO timestamps must include timezone; maximum range 24 hours. Saves a local report and replies with counts; never forwards old messages or replays jobs. |
 | `/addfriend` | Find and send a friend request by phone number. |
 | `/friendrequests` | Review friend requests and group invitations. |
 | `/joingroup` | Join a Zalo group from a link or invitation box. |

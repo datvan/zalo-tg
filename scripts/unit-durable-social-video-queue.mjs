@@ -52,7 +52,10 @@ assert.equal(reverse.target, 'telegram');
 assert.notEqual(reverse.id, first.id);
 queue.markSocialVideoJobPartDone(first.id, 0, clientId, { msgId: 'zalo-msg' });
 assert.equal(queue.getSocialVideoJob(first.id)?.sentParts?.['0']?.clientId, clientId);
+queue.setSocialVideoJobPartCounts(first.id, 1, 1);
+queue.markSocialVideoJobSourcePartDone(first.id, 0, clientId, { msgId: 'zalo-msg' });
 assert.equal(queue.completeSocialVideoJob(first.id)?.status, 'done');
+assert.equal(queue.failSocialVideoJob(first.id, 'late callback')?.status, 'done');
 
 const manifestDir = mkdtempSync(path.join(tmpdir(), 'zalo-tg-social-manifest-'));
 const manifestPath = path.join(manifestDir, 'part.mp4');
@@ -66,6 +69,34 @@ queue.markSocialVideoJobPartDone(reverse.id, 0, 'telegram-msg-0', { message_id: 
 assert.equal(queue.completeSocialVideoJob(reverse.id)?.status, 'done');
 assert.equal(queue.listReplayableSocialVideoJobs().length, 0);
 assert.equal(queue.hasSocialVideoJobPartManifestMismatch(queue.getSocialVideoJob(reverse.id), [{ index: 0, sizeBytes: 12, sha256: manifest[0].sha256 }, { index: 1, sizeBytes: 12, sha256: manifest[0].sha256 }]), true);
+const splitJob = queue.createDurableSocialVideoJob({
+  source: 'telegram', target: 'zalo', sourceMessageId: 'split', topicId: 35,
+  text: 'https://youtube.com/shorts/split', url: 'https://youtube.com/shorts/split',
+  zaloId: 'zalo-room', threadType: 1, mirrorSource: true,
+});
+const telegramManifest = [{ index: 0, sizeBytes: 10 }, { index: 1, sizeBytes: 11 }, { index: 2, sizeBytes: 12 }];
+const zaloManifest = [{ index: 0, sizeBytes: 20 }, { index: 1, sizeBytes: 21 }];
+queue.setSocialVideoJobPartCounts(splitJob.id, 3, 2);
+queue.setSocialVideoJobPartManifests(splitJob.id, telegramManifest, zaloManifest);
+queue.markSocialVideoJobPartDone(splitJob.id, 0, 'tg-0', { message_id: 10 });
+queue.markSocialVideoJobPartDone(splitJob.id, 1, 'tg-1', { message_id: 11 });
+queue.markSocialVideoJobPartDone(splitJob.id, 2, 'tg-2', { message_id: 12 });
+queue.markSocialVideoJobSourcePartDone(splitJob.id, 0, 'zalo-0', { msgId: 20 });
+assert.equal(queue.completeSocialVideoJob(splitJob.id)?.status, 'pending');
+queue.markSocialVideoJobSourcePartDone(splitJob.id, 1, 'zalo-1', { msgId: 21 });
+assert.equal(queue.completeSocialVideoJob(splitJob.id)?.status, 'done');
+const duplicate = queue.createDurableSocialVideoJob({
+  source: 'telegram', target: 'zalo', sourceMessageId: 'duplicate', topicId: 35,
+  text: 'https://youtube.com/shorts/duplicate', url: 'https://youtube.com/shorts/duplicate',
+  zaloId: 'zalo-room', threadType: 1,
+});
+const skipped = queue.skipSocialVideoJob(duplicate.id);
+assert.equal(skipped?.status, 'skipped');
+assert.equal(skipped?.skipReason, 'duplicate');
+assert.equal(queue.beginSocialVideoJob(duplicate.id)?.status, 'skipped');
+assert.equal(queue.completeSocialVideoJob(duplicate.id)?.status, 'skipped');
+assert.equal(queue.failSocialVideoJob(duplicate.id, new Error('duplicate'))?.status, 'skipped');
+assert.equal(queue.listReplayableSocialVideoJobs().some(job => job.id === duplicate.id), false);
 rmSync(manifestDir, { recursive: true, force: true });
 rmSync(root, { recursive: true, force: true });
 console.log('durable social video queue ok');

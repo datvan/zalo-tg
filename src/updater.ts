@@ -18,10 +18,12 @@ function gitExec(cmd: string): string {
 
 function getNewCommit(): string | null {
   try {
-    gitExec('git fetch origin main --quiet');
-    const behind = gitExec('git log HEAD..origin/main --oneline');
+    if (gitExec('git remote get-url fork').replace(/\.git$/, '') !== 'https://github.com/datvan/zalo-tg') return null;
+    if (gitExec('git status --porcelain')) return null;
+    gitExec('git fetch fork dat-hardening --quiet');
+    const behind = gitExec('git log HEAD..fork/dat-hardening --oneline');
     if (!behind) return null;
-    return gitExec('git rev-parse --short origin/main');
+    return gitExec('git rev-parse --short fork/dat-hardening');
   } catch {
     return null;
   }
@@ -29,7 +31,7 @@ function getNewCommit(): string | null {
 
 function getChangelog(): string {
   try {
-    return gitExec('git log HEAD..origin/main --oneline --no-merges');
+    return gitExec('git log HEAD..fork/dat-hardening --oneline --no-merges');
   } catch {
     return '';
   }
@@ -79,8 +81,10 @@ export function startUpdateChecker(bot: Telegraf): void {
         { parse_mode: 'HTML' },
       ).catch(() => undefined);
 
-      // 1. git pull (--autostash handles unstaged changes when pull.rebase=true)
-      execSync('git pull --autostash origin main', { cwd: PROJECT_ROOT, stdio: 'pipe', timeout: 120_000 });
+      // Refuse dirty or unexpected checkout before any update.
+      if (gitExec('git status --porcelain') || gitExec('git remote get-url fork').replace(/\.git$/, '') !== 'https://github.com/datvan/zalo-tg' || gitExec('git branch --show-current') !== 'dat-hardening') throw new Error('Updater requires clean dat-hardening checkout on datvan fork');
+      // Fast-forward only; never stash user changes.
+      execSync('git pull --ff-only fork dat-hardening', { cwd: PROJECT_ROOT, stdio: 'pipe', timeout: 120_000 });
 
       await ctx.editMessageText(
         '⏳ <b>Đang cập nhật...</b>\n\n✅ git pull\nnpm install...',
