@@ -50,6 +50,20 @@ test('import and health patches do not touch runtime files before explicit start
   health.markHealth({ status: 'error' });
   assert.equal(readFileSync(health.healthPath, 'utf8'), before);
 });
+test('poll heartbeat is persisted without changing Telegram update or traffic timestamps', () => {
+  const instance = health.createHealth(path.join(root, 'poll-heartbeat'));
+  const updateAt = '2026-11-18T12:00:00.000Z';
+  const pollAt = '2026-11-18T12:01:00.000Z';
+  const stop = instance.startHealth();
+  try {
+    instance.markHealth({ lastTelegramUpdateAt: updateAt });
+    instance.markHealth({ lastTelegramPollAt: pollAt });
+    const saved = instance.readHealthFile()!;
+    assert.equal(saved.lastTelegramPollAt, pollAt);
+    assert.equal(saved.lastTelegramUpdateAt, updateAt);
+    assert.equal(saved.lastTrafficAt, updateAt);
+  } finally { stop(); }
+});
 test('corrupt JSON fails closed and remains intact; atomic replacement roundtrips', () => {
   const file = path.join(root, 'atomic.json');
   assert.deepEqual(readJson(file, () => ({})), {});

@@ -13,6 +13,7 @@ export interface BridgeHealth {
   telegramStartedAt?: string;
   zaloStartedAt?: string;
   lastTelegramUpdateAt?: string;
+  lastTelegramPollAt?: string;
   lastZaloEventAt?: string;
   lastTgToZaloSuccessAt?: string;
   lastZaloToTgSuccessAt?: string;
