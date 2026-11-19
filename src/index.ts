@@ -8,7 +8,7 @@ import { setupTelegramHandler } from './telegram/handler.js';
 import { config } from './config.js';
 import { getHealth, markError, markHealth, startHealth } from './health.js';
 import { startFacebookSessionWatchdog, closeFacebookBrowser } from './utils/facebookBrowserSession.js';
-import { registerShutdownHandler, requestShutdown } from './lifecycle.js';
+import { launchWithRetry, registerShutdownHandler, requestShutdown } from './lifecycle.js';
 import { startSocialVideoMonitor, stopSocialVideoQueue } from './utils/socialVideo.js';
 import { startYtDlpWatchdog } from './utils/ytDlpMaintenance.js';
 import { escapeHtml } from './utils/format.js';
@@ -268,10 +268,10 @@ async function main(): Promise<void> {
   );
 
   // ── Start Telegram bot so /login can be received immediately ───────────────
-  // NOTE: tgBot.launch() runs the polling loop forever, so we must NOT await it.
-  // The second argument callback fires once getMe() + deleteWebhook() succeed.
-  tgBot.launch({ allowedUpdates: ['message', 'callback_query', 'message_reaction', 'poll_answer', 'poll'] }, () => {
-    console.log('[Boot] Telegram bot started ✓');
+  // Telegraf calls onLaunch after getMe(), before deleteWebhook() and polling.
+  // Run boot side effects once; supervise the full launch promise below.
+  const onTelegramLaunch = () => {
+    console.log('[Boot] Telegram bot authenticated ✓');
 
     // ── Attempt Zalo login in background ────────────────────────────────────
     // If credentials.json exists → connects automatically and updates currentApi.
@@ -325,7 +325,7 @@ async function main(): Promise<void> {
         )
         .catch(() => undefined);
     }));
-  });
+  };
 
   registerShutdownHandler(async (signal, exitCode) => {
     stopping = true;
@@ -350,6 +350,12 @@ async function main(): Promise<void> {
   process.on('message', message => {
     if (message === 'shutdown') void requestShutdown('PM2');
   });
+
+  await launchWithRetry(
+    onLaunch => tgBot.launch({ allowedUpdates: ['message', 'callback_query', 'message_reaction', 'poll_answer', 'poll'] }, onLaunch),
+    onTelegramLaunch,
+    () => stopping,
+  );
 }
 
 main().catch((err: unknown) => {
