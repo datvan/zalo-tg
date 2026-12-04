@@ -7,7 +7,14 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "test": "node scripts/unit-watchdog-zalo-stale.mjs && node scripts/unit-zalo-health-wiring.mjs && node scripts/unit-durable-social-video-queue.mjs && node scripts/unit-social-video-upload-retry.mjs && node scripts/unit-encoding-guard.mjs && node scripts/unit-sender-name.mjs && node scripts/unit-topic-name.mjs && node scripts/unit-zalo-send-video-client-id.mjs && node scripts/unit-zalo-social-video-metadata.mjs && node scripts/unit-social-video-regression.mjs && node scripts/unit-telegram-social-video-parts.mjs && node scripts/unit-facebook-browser-session.mjs"
+    "test": "npm run build && npm run test:unit && npm run test:scripts",
+    "test:scripts": "node --import ./scripts/test-isolation.mjs --import tsx scripts/unit-audio-loudnorm.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-watchdog-zalo-stale.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-watchdog-telegram-polling.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-zalo-health-wiring.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-durable-social-video-queue.mjs && node --import ./scripts/test-isolation.mjs --import tsx scripts/unit-h265-policy.mjs && node --import ./scripts/test-isolation.mjs --import tsx scripts/unit-h265-process.mjs && node --import ./scripts/test-isolation.mjs --import tsx scripts/unit-h265-audio-budget.mjs && node --import ./scripts/test-isolation.mjs --import tsx scripts/unit-h265-ownership.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-social-video-upload-retry.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-encoding-guard.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-sender-name.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-topic-name.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-zalo-send-video-client-id.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-zalo-social-video-metadata.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-social-video-classifier.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-social-video-regression.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-telegram-social-video-parts.mjs && node --import ./scripts/test-isolation.mjs --import tsx scripts/unit-facebook-dash-audio.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-facebook-session-expiry.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-tiktok-browser-session.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-session-check-errors.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-social-video-repost-index.mjs && node --import ./scripts/test-isolation.mjs scripts/unit-ytdlp-resolution.mjs",
+    "check": "npm test",
+    "tui:build": "go build -o bin/zalo-tg-tui ./cmd/zalo-tg-tui",
+    "security:audit": "npm audit --omit=dev --audit-level=high",
+    "test:historical": "node --import tsx --test tests/issue47.test.ts tests/media.test.ts tests/store.test.ts tests/sent-cache.test.ts",
+    "test:unit": "node --import tsx --test tests/config.test.ts tests/design-hardening.test.ts tests/format.test.ts tests/lifecycle.test.ts tests/privateFile.test.ts tests/reaction.test.ts tests/setupWizard.test.ts tests/tgQueue.test.ts tests/autoReply.test.ts tests/bridge-mapping.test.ts tests/social-video-reconnect.test.ts tests/issue47.test.ts tests/media.test.ts tests/store.test.ts tests/sent-cache.test.ts tests/history-audit.test.ts tests/history-audit-service.test.ts",
+    "test:browser": "node scripts/unit-facebook-browser-session.mjs"
   },
   "dependencies": {
     "@types/qrcode": "^1.5.6",
@@ -15,7 +22,7 @@
     "dotenv": "^16.4.5",
     "image-size": "^2.0.2",
     "lottie-web": "^5.13.0",
-    "puppeteer": "^24.43.0",
+    "puppeteer": "^25.15.0",
     "qrcode": "^1.5.4",
     "qrcode-terminal": "^0.12.0",
     "telegraf": "^4.16.3",
@@ -27,5 +34,8 @@
     "@types/qrcode-terminal": "^0.12.2",
     "tsx": "^4.15.6",
     "typescript": "^5.4.5"
+  },
+  "engines": {
+    "node": ">=22.12"
   }
 }

@@ -1,24 +1,25 @@
+import { socialVideoLabel } from './socialVideoUrl.js';
+export { extractSocialVideoUrl, extractSocialVideoUrls, extractUnsupportedSocialPostUrl, canonicalSocialVideoKey, socialVideoLabel } from './socialVideoUrl.js';
+import { canonicalSocialVideoKey } from './socialVideoUrl.js';
 import { existsSync, mkdirSync, readdirSync, statSync, readFileSync, writeFileSync } from 'fs';
-import { spawn } from 'child_process';
+import { spawn, jobFetch as fetch, runWithJobSignal, assertJobActive } from './jobContext.js';
+import { positiveEnv, dataPath } from './paths.js';
 import path from 'path';
-import { cleanTemp } from './media.js';
+import { AudioRequiredError, cleanTemp, encodeH265, probeMedia, SegmentOversizeError, type MediaProbe, type H265EncodeResult } from './media.js';
 import { markError, markHealth } from '../health.js';
 import { fetchText, downloadBinary } from './tiktokWebFallback.js';
 import { downloadTikTokViaBrowser } from './tiktokBrowserFallback.js';
 import { downloadThreadsViaBrowser } from './threadsBrowserFallback.js';
-import { downloadFacebookViaBrowser } from './facebookBrowserFallback.js';
-import { FB_NETSCAPE_COOKIES_PATH } from './facebookBrowserSession.js';
+import { downloadFacebookViaBrowser, facebookMissingVideoReason } from './facebookBrowserFallback.js';
+import { FB_NETSCAPE_COOKIES_PATH, checkFacebookSessionAlive, refreshFacebookCookiesFile } from './facebookBrowserSession.js';
 import { ytDlpBinPath } from './ytDlpMaintenance.js';
+import { classifyTikTokData, tikTokSkipDetail, SocialVideoSkip } from './socialVideoClassification.js';
 
 const TMP_DIR = process.env.TMP || process.env.TEMP || '/tmp';
-// Stop at JSON/string delimiters when Zalo embeds link previews as serialized payloads.
-const SOCIAL_VIDEO_RE = /https?:\/\/(?:www\.|m\.|vt\.|vm\.)?(?:tiktok\.com\/[^\s"'<>\\\]}]+|youtube\.com\/[^\s"'<>\\\]}]+|youtu\.be\/[^\s"'<>\\\]}]+|facebook\.com\/(?:reel|watch|share\/r|share\/v)\/[^\s"'<>\\\]}]+|fb\.watch\/[^\s"'<>\\\]}]+|threads\.(?:com|net)\/(?:@[^\/\s"'<>\\\]}]+\/post\/|share\/)[^\s"'<>\\\]}]+|vk\.com\/video[^\s"'<>\\\]}]+|vkvideo\.ru\/video[^\s"'<>\\\]}]+)/i;
-const SOCIAL_VIDEO_RE_GLOBAL = /https?:\/\/(?:www\.|m\.|vt\.|vm\.)?(?:tiktok\.com\/[^\s"'<>\\\]}]+|youtube\.com\/[^\s"'<>\\\]}]+|youtu\.be\/[^\s"'<>\\\]}]+|facebook\.com\/(?:reel|watch|share\/r|share\/v)\/[^\s"'<>\\\]}]+|fb\.watch\/[^\s"'<>\\\]}]+|threads\.(?:com|net)\/(?:@[^\/\s"'<>\\\]}]+\/post\/|share\/)[^\s"'<>\\\]}]+|vk\.com\/video[^\s"'<>\\\]}]+|vkvideo\.ru\/video[^\s"'<>\\\]}]+)/ig;
-const UNSUPPORTED_SOCIAL_POST_RE = /https?:\/\/(?:www\.|m\.)?facebook\.com\/share\/(?:p|post)\/\S+/i;
-const ZALO_MAX_BYTES = Number(process.env.ZALO_VIDEO_MAX_BYTES || 90 * 1024 * 1024);
-const ZALO_TARGET_SEGMENT_BYTES = Number(process.env.ZALO_VIDEO_TARGET_BYTES || 85 * 1024 * 1024);
-const TELEGRAM_MAX_BYTES = Number(process.env.TELEGRAM_VIDEO_MAX_BYTES || 50 * 1024 * 1024);
-const TELEGRAM_TARGET_SEGMENT_BYTES = Number(process.env.TELEGRAM_VIDEO_TARGET_BYTES || 45 * 1024 * 1024);
+const ZALO_MAX_BYTES = positiveEnv('ZALO_VIDEO_MAX_BYTES', 90 * 1024 * 1024);
+const ZALO_TARGET_SEGMENT_BYTES = positiveEnv('ZALO_VIDEO_TARGET_BYTES', 85 * 1024 * 1024);
+const TELEGRAM_MAX_BYTES = positiveEnv('TELEGRAM_VIDEO_MAX_BYTES', 50 * 1024 * 1024);
+const TELEGRAM_TARGET_SEGMENT_BYTES = positiveEnv('TELEGRAM_VIDEO_TARGET_BYTES', 45 * 1024 * 1024);
 
 export function telegramPartCountForSize(size: number): number {
   return size <= TELEGRAM_MAX_BYTES ? 1 : Math.ceil(size / TELEGRAM_TARGET_SEGMENT_BYTES);
@@ -28,16 +29,17 @@ export function zaloPartCountForSize(size: number): number {
   return size <= ZALO_MAX_BYTES ? 1 : Math.ceil(size / ZALO_TARGET_SEGMENT_BYTES);
 }
 
-export async function prepareTelegramVideoPaths(paths: string[]): Promise<string[]> {
-  return prepareVideoPaths(paths, TELEGRAM_MAX_BYTES, TELEGRAM_TARGET_SEGMENT_BYTES, 'Telegram');
+export async function prepareTelegramVideoPaths(paths: string[], requireAudio = true, skipAudioBoost?: boolean): Promise<string[]> {
+  return prepareVideoPaths(paths, TELEGRAM_MAX_BYTES, TELEGRAM_TARGET_SEGMENT_BYTES, 'Telegram', requireAudio, skipAudioBoost);
 }
 
-export async function prepareZaloVideoPaths(paths: string[]): Promise<string[]> {
-  return prepareVideoPaths(paths, ZALO_MAX_BYTES, ZALO_TARGET_SEGMENT_BYTES, 'Zalo');
+export async function prepareZaloVideoPaths(paths: string[], requireAudio = true, skipAudioBoost?: boolean): Promise<string[]> {
+  return prepareVideoPaths(paths, ZALO_MAX_BYTES, ZALO_TARGET_SEGMENT_BYTES, 'Zalo', requireAudio, skipAudioBoost);
 }
 
-async function prepareVideoPaths(paths: string[], maxBytes: number, targetBytes: number, label: string): Promise<string[]> {
+async function prepareVideoPaths(paths: string[], maxBytes: number, targetBytes: number, label: string, requireAudio: boolean, skipAudioBoost?: boolean): Promise<string[]> {
   const prepared: string[] = [];
+  const generated = new Set<string>();
   try {
     for (const inputPath of paths) {
       const size = statSync(inputPath).size;
@@ -45,19 +47,20 @@ async function prepareVideoPaths(paths: string[], maxBytes: number, targetBytes:
         prepared.push(inputPath);
         continue;
       }
-      const duration = await probeDurationSeconds(inputPath);
-      const parts = await splitVideoBySize(inputPath, duration, Math.ceil(size / targetBytes), maxBytes, label);
+      const probe = await probeMedia(inputPath);
+      const parts = await splitVideoBySize(inputPath, probe, Math.ceil(size / targetBytes), maxBytes, label, requireAudio, skipAudioBoost);
+      for (const part of parts) generated.add(part);
       prepared.push(...parts);
     }
     return prepared;
   } catch (err) {
-    for (const part of new Set(prepared)) await cleanTemp(part);
+    for (const part of generated) await cleanTemp(part);
     throw err;
   }
 }
 const MAX_QUEUE_PER_THREAD = 10;
-const SOCIAL_JOB_TIMEOUT_MS = Number(process.env.SOCIAL_JOB_TIMEOUT_MS || 12 * 60 * 1000);
-const SOCIAL_QUEUE_STALE_MS = Number(process.env.SOCIAL_QUEUE_STALE_MS || 15 * 60 * 1000);
+const SOCIAL_JOB_TIMEOUT_MS = positiveEnv('SOCIAL_JOB_TIMEOUT_MS', 12 * 60 * 1000);
+const SOCIAL_QUEUE_STALE_MS = positiveEnv('SOCIAL_QUEUE_STALE_MS', 15 * 60 * 1000);
 
 let loggedYtDlpBin = false;
 
@@ -83,9 +86,9 @@ function getYtDlpCookiesArgs(url: string): string[] {
     if (!cookiePath) return [];
     return ['--cookies', cookiePath];
   }
-  const tiktokCookiePath = process.env.TIKTOK_COOKIES_PATH?.trim() || path.resolve(process.cwd(), 'data', 'tiktok-cookies.txt');
+  const tiktokCookiePath = process.env.TIKTOK_COOKIES_PATH?.trim() || dataPath('tiktok-cookies.txt');
   if (/tiktok\.com/i.test(url) && existsSync(tiktokCookiePath)) return ['--cookies', tiktokCookiePath];
-  const vkCookiePath = process.env.VK_COOKIES_PATH?.trim() || path.resolve(process.cwd(), 'data', 'vk-cookies.txt');
+  const vkCookiePath = process.env.VK_COOKIES_PATH?.trim() || dataPath('vk-cookies.txt');
   if (/(^|\.)vk\.com|(^|\.)vkvideo\.ru/i.test(new URL(url).hostname) && existsSync(vkCookiePath)) return ['--cookies', vkCookiePath];
   return [];
 }
@@ -142,16 +145,19 @@ export interface SocialVideoMeta {
 export interface SocialVideoDownloadResult {
   paths: string[];
   meta: SocialVideoMeta;
+  requireAudio: boolean;
 }
 
 const queues = new Map<string, QueueItem<unknown>[]>();
 const dedupKeys = new Map<string, number>();
 const DEDUP_TTL_MS = 30 * 60 * 1000;
 let globalRunning = false;
+let accepting = true;
+let activeController: AbortController | undefined;
 let currentJobStartedAtMs = 0;
 let currentJobLabel: string | undefined;
 
-const UPLOAD_ATTACHMENT_TIMEOUT_MS = Number(process.env.ZALO_UPLOAD_ATTACHMENT_TIMEOUT_MS || 120_000);
+const UPLOAD_ATTACHMENT_TIMEOUT_MS = positiveEnv('ZALO_UPLOAD_ATTACHMENT_TIMEOUT_MS', 120_000);
 
 /**
  * zca-js's uploadAttachment() has no built-in timeout: a stalled Zalo CDN connection
@@ -174,8 +180,10 @@ export async function withUploadRetry<T>(
   let lastErr: unknown;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
+      assertJobActive();
       return await withUploadTimeout(upload(), label, timeoutMs);
     } catch (err) {
+      assertJobActive();
       lastErr = err;
       if (attempt >= attempts) break;
       const delayMs = retryDelayMs * attempt;
@@ -195,84 +203,20 @@ export function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: st
   return Promise.race([promise, timeout]).finally(() => { if (timer) clearTimeout(timer); });
 }
 
-setInterval(() => {
-  if (!globalRunning || !currentJobStartedAtMs) return;
-  const age = Date.now() - currentJobStartedAtMs;
-  if (age <= SOCIAL_QUEUE_STALE_MS) return;
-  const label = currentJobLabel ?? 'unknown';
-  const err = new Error(`Social video queue stale after ${Math.round(age / 1000)}s: ${label}`);
-  console.error('[SocialVideo][Queue] STALE', err.message);
-  markError(err);
-  // The per-job timeout should release the queue. This interval is an external health signal
-  // for the supervisor/watchdog so a wedged event loop or native child process is not silent.
-}, 60_000).unref();
+export function startSocialVideoMonitor(): () => void {
+  const timer = setInterval(() => {
+    if (!globalRunning || !currentJobStartedAtMs) return;
+    const age = Date.now() - currentJobStartedAtMs;
+    if (age <= SOCIAL_QUEUE_STALE_MS) return;
+    const label = currentJobLabel ?? 'unknown';
+    const err = new Error(`Social video queue stale after ${Math.round(age / 1000)}s: ${label}`);
+    console.error('[SocialVideo][Queue] STALE', err.message);
+    markError(err);
+    // Keep the slot until adapters settle. The supervisor can recover a permanently stuck SDK call.
+}, 60_000);
+  timer.unref();
+  return () => clearInterval(timer);
 
-export function extractSocialVideoUrl(text: string): string | undefined {
-  return extractSocialVideoUrls(text)[0];
-}
-
-export function extractSocialVideoUrls(text: string): string[] {
-  const urls: string[] = [];
-  const seen = new Set<string>();
-  for (const match of text.matchAll(SOCIAL_VIDEO_RE_GLOBAL)) {
-    const url = match[0].replace(/[\])}>.,!?'\"]+$/, '');
-    // TikTok photo posts are not videos. yt-dlp currently returns "Unsupported URL" for
-    // /@user/photo/<id>, so do not enqueue them into the social-video repost pipeline.
-    // The original message/link will still be bridged as plain text.
-    if (/tiktok\.com\/[^\s]+\/photo\/\d+/i.test(url)) continue;
-    const key = canonicalSocialVideoKey(url);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    urls.push(url);
-  }
-  return urls;
-}
-
-
-
-export function extractUnsupportedSocialPostUrl(text: string): { url: string; reason: string } | undefined {
-  const match = text.match(SOCIAL_VIDEO_RE);
-  if (!match) {
-    const unsupportedMatch = text.match(UNSUPPORTED_SOCIAL_POST_RE);
-    if (!unsupportedMatch) return undefined;
-    const unsupportedUrl = unsupportedMatch[0].replace(/[\])}>.,!?]+$/, '');
-    return { url: unsupportedUrl, reason: 'Link này là Facebook post, không phải video nên bridge không tự tải/repost dạng video.' };
-  }
-  const url = match[0].replace(/[\])}>.,!?]+$/, '');
-  if (/tiktok\.com\/[^\s]+\/photo\/\d+/i.test(url)) {
-    return { url, reason: 'Link này là TikTok photo post, không phải video nên bridge chưa hỗ trợ tải/upload tự động.' };
-  }
-  return undefined;
-}
-export function canonicalSocialVideoKey(url: string): string {
-  try {
-    const u = new URL(url);
-    const host = u.hostname.replace(/^www\.|^m\./i, '').toLowerCase();
-    if (host.includes('tiktok.com')) {
-      const videoMatch = u.pathname.match(/\/video\/(\d+)/i);
-      if (videoMatch) return `tiktok:video:${videoMatch[1]}`;
-      const shortCode = u.pathname.split('/').filter(Boolean)[0];
-      return `tiktok:short:${shortCode || url}`;
-    }
-    if (host.includes('youtube.com') || host.includes('youtu.be')) {
-      const id = host.includes('youtu.be') ? u.pathname.split('/').filter(Boolean)[0] : (u.searchParams.get('v') ?? u.pathname.split('/').filter(Boolean).pop());
-      return `youtube:${id || url}`;
-    }
-    if (host.includes('threads.com') || host.includes('threads.net')) {
-      const shortcode = u.pathname.match(/\/post\/([^/?#]+)/i)?.[1] ?? u.pathname.split('/').filter(Boolean).pop();
-      return `threads:${shortcode || url}`;
-    }
-    if (host.includes('facebook.com') || host.includes('fb.watch')) {
-      const parts = u.pathname.split('/').filter(Boolean);
-      const id = parts.find(part => /^\d{8,}$/.test(part)) ?? parts.join('/');
-      return `facebook:${id || url}`;
-    }
-    if (host.includes('vk.com') || host.includes('vkvideo.ru')) {
-      const m = u.pathname.match(/video(-?\d+_\d+)/i) ?? url.match(/video(-?\d+_\d+)/i);
-      return `vk:${m?.[1] || u.pathname || url}`;
-    }
-  } catch { /* keep raw fallback */ }
-  return url.toLowerCase().replace(/[?#].*$/, '');
 }
 
 function pumpQueues(): void {
@@ -288,10 +232,20 @@ function pumpQueues(): void {
   const remaining = [...queues.values()].reduce((sum, q) => sum + q.length, 0);
   markHealth({ queueRunning: true, queueLength: remaining, currentJob: item.label, currentJobStartedAt: new Date(currentJobStartedAtMs).toISOString() });
   console.log(`[SocialVideo][Queue] START label=${item.label} thread=${threadKey} remaining=${remaining}`);
-  withTimeout(item.run(), SOCIAL_JOB_TIMEOUT_MS, item.label)
+  const controller = new AbortController();
+  activeController = controller;
+  const deadline = setTimeout(() => controller.abort(new Error(`Social video job timeout: ${item.label}`)), SOCIAL_JOB_TIMEOUT_MS);
+  // Retain slot until uncancellable SDK calls settle. Never overlap a timed-out worker.
+  runWithJobSignal(controller.signal, async () => {
+    const result = await item.run();
+    controller.signal.throwIfAborted();
+    return result;
+  })
     .then(item.resolve)
     .catch(err => { console.error(`[SocialVideo][Queue] FAIL label=${item.label}:`, err); markError(err); item.reject(err); })
     .finally(() => {
+      clearTimeout(deadline);
+      activeController = undefined;
       globalRunning = false;
       currentJobStartedAtMs = 0;
       currentJobLabel = undefined;
@@ -302,6 +256,7 @@ function pumpQueues(): void {
 }
 
 export function enqueueSocialVideo<T>(threadKey: string, label: string, run: () => Promise<T>, dedupKey?: string): Promise<T | undefined> {
+  if (!accepting) return Promise.reject(new Error('Social video queue stopping'));
   const now = Date.now();
   for (const [key, ts] of dedupKeys) {
     if (now - ts > DEDUP_TTL_MS) dedupKeys.delete(key);
@@ -343,16 +298,6 @@ export function enqueueSocialVideo<T>(threadKey: string, label: string, run: () 
     });
     pumpQueues();
   });
-}
-
-export function socialVideoLabel(url: string): string {
-  const lower = url.toLowerCase();
-  if (lower.includes('tiktok.com')) return 'TikTok';
-  if (lower.includes('youtu.be') || lower.includes('youtube.com')) return 'YouTube';
-  if (lower.includes('facebook.com') || lower.includes('fb.watch')) return 'Facebook Reels';
-  if (lower.includes('threads.com') || lower.includes('threads.net')) return 'Threads';
-  if (lower.includes('vk.com') || lower.includes('vkvideo.ru')) return 'VK Video';
-  return 'Social video';
 }
 
 async function hasVideoStream(inputPath: string): Promise<boolean> {
@@ -407,27 +352,17 @@ function isSilentUploadAllowed(url: string): boolean {
   return allowed.includes(canonicalSocialVideoKey(url));
 }
 
-async function normalizeForZalo(inputPath: string, suffix = '', allowSilent = false): Promise<string> {
-  if (!(await hasVideoStream(inputPath))) throw new Error(`Downloaded social media has no video stream: ${inputPath}`);
-  if (!allowSilent && !(await hasAudioStream(inputPath))) throw new Error(`Downloaded social media has no audio stream; refusing to upload silent video: ${inputPath}`);
-  const outputPath = path.join(TMP_DIR, `social_zalo_${Date.now()}${suffix}.mp4`);
-  await new Promise<void>((resolve, reject) => {
-    const p = spawn('ffmpeg', [
-      '-y', '-i', inputPath,
-      '-map', '0:v:0', '-map', '0:a:0?',
-      '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
-      '-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '26', '-b:v', '0',
-      '-pix_fmt', 'yuv420p',
-      '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
-      '-movflags', '+faststart',
-      outputPath,
-    ], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stderr = '';
-    p.stderr.on('data', d => { stderr += String(d); });
-    p.on('close', code => code === 0 ? resolve() : reject(new Error(`ffmpeg exit ${code}: ${stderr.slice(-4000)}`)));
-    p.on('error', reject);
+async function normalizeForZalo(inputPath: string, suffix = '', allowSilent = false, skipAudioBoost?: boolean): Promise<H265EncodeResult> {
+  const probe = await probeMedia(inputPath);
+  if (!probe.audio && !allowSilent) throw new AudioRequiredError(inputPath);
+  return encodeH265(inputPath, {
+    prefix: `social_zalo${suffix || ''}`,
+    purpose: 'social',
+    requireAudio: !allowSilent,
+    probe,
+    allowSourceFallback: true,
+    skipAudioBoost,
   });
-  return outputPath;
 }
 
 export async function createSocialVideoThumbnail(inputPath: string): Promise<string> {
@@ -448,65 +383,40 @@ export async function createSocialVideoThumbnail(inputPath: string): Promise<str
   return outputPath;
 }
 
-async function probeDurationSeconds(inputPath: string): Promise<number> {
-  const out = await new Promise<string>((resolve, reject) => {
-    const p = spawn('ffprobe', [
-      '-v', 'error',
-      '-show_entries', 'format=duration',
-      '-of', 'default=noprint_wrappers=1:nokey=1',
-      inputPath,
-    ], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    p.stdout.on('data', d => { stdout += String(d); });
-    p.stderr.on('data', d => { stderr += String(d); });
-    p.on('close', code => code === 0 ? resolve(stdout.trim()) : reject(new Error(`ffprobe exit ${code}: ${stderr.slice(-1000)}`)));
-    p.on('error', reject);
+async function normalizeSegmentForZalo(inputPath: string, probe: MediaProbe, start: number, duration: number, idx: number, maxBytes: number, requireAudio: boolean, skipAudioBoost?: boolean): Promise<string> {
+  const result = await encodeH265(inputPath, {
+    prefix: `social_zalo_part${idx}`,
+    purpose: 'social-segment',
+    requireAudio,
+    probe,
+    startSeconds: start,
+    durationSeconds: duration,
+    maxOutputBytes: maxBytes,
+    skipAudioBoost,
   });
-  const duration = Number(out);
-  return Number.isFinite(duration) && duration > 0 ? duration : 300;
-}
-
-async function normalizeSegmentForZalo(inputPath: string, start: number, duration: number, idx: number): Promise<string> {
-  if (!(await hasAudioStream(inputPath))) throw new Error(`Downloaded social media has no audio stream; refusing to split/upload silent video: ${inputPath}`);
-  const outputPath = path.join(TMP_DIR, `social_zalo_${Date.now()}_part${idx}.mp4`);
-  await new Promise<void>((resolve, reject) => {
-    const p = spawn('ffmpeg', [
-      '-y', '-ss', String(start), '-i', inputPath,
-      '-t', String(duration),
-      '-map', '0:v:0', '-map', '0:a:0?',
-      '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
-      '-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '26', '-b:v', '0',
-      '-pix_fmt', 'yuv420p',
-      '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
-      '-movflags', '+faststart',
-      outputPath,
-    ], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stderr = '';
-    p.stderr.on('data', d => { stderr += String(d); });
-    p.on('close', code => code === 0 ? resolve() : reject(new Error(`ffmpeg segment exit ${code}: ${stderr.slice(-4000)}`)));
-    p.on('error', reject);
-  });
-  return outputPath;
+  if (result.kind !== 'encoded') throw new Error(`Segment encoding returned unexpected result: ${result.kind}`);
+  return result.path;
 }
 
 async function splitVideoBySize(
   inputPath: string,
-  duration: number,
+  probe: MediaProbe,
   initialParts: number,
   maxBytes: number,
   label: string,
+  requireAudio: boolean,
+  skipAudioBoost?: boolean,
 ): Promise<string[]> {
   let parts = Math.max(2, initialParts);
   for (let attempt = 0; attempt < 8; attempt++) {
     const outputs: string[] = [];
     let largestSize = 0;
-    const segmentDuration = Math.ceil(duration / parts);
+    const segmentDuration = Math.ceil(probe.durationSeconds / parts);
     try {
       for (let i = 0; i < parts; i++) {
         const start = i * segmentDuration;
-        if (start >= duration) break;
-        const out = await normalizeSegmentForZalo(inputPath, start, Math.min(segmentDuration, duration - start), attempt * parts + i + 1);
+        if (start >= probe.durationSeconds) break;
+        const out = await normalizeSegmentForZalo(inputPath, probe, start, Math.min(segmentDuration, probe.durationSeconds - start), attempt * parts + i + 1, maxBytes, requireAudio, skipAudioBoost);
         const size = statSync(out).size;
         largestSize = Math.max(largestSize, size);
         outputs.push(out);
@@ -515,24 +425,14 @@ async function splitVideoBySize(
       if (largestSize <= maxBytes && outputs.length > 0) return outputs;
     } catch (err) {
       for (const output of outputs) await cleanTemp(output);
-      throw err;
+      if (!(err instanceof SegmentOversizeError)) throw err;
+      largestSize = err.observedBytes;
     }
     for (const output of outputs) await cleanTemp(output);
     parts = Math.max(parts + 1, Math.ceil(parts * Math.max(1.5, largestSize / maxBytes) * 1.1));
     console.warn(`[SocialVideo] ${label} split attempt ${attempt + 1} exceeded ${maxBytes} bytes; retrying with ${parts} part(s)`);
   }
   throw new Error(`${label} video could not be split into parts below ${maxBytes} bytes`);
-}
-
-async function splitForZalo(inputPath: string, firstNormalizedPath: string): Promise<string[]> {
-  const firstSize = statSync(firstNormalizedPath).size;
-  if (firstSize <= ZALO_MAX_BYTES) return [firstNormalizedPath];
-
-  await cleanTemp(firstNormalizedPath);
-  const duration = await probeDurationSeconds(inputPath);
-  const parts = await splitVideoBySize(inputPath, duration, zaloPartCountForSize(firstSize), ZALO_MAX_BYTES, 'Zalo');
-  console.log(`[SocialVideo] Split ${Math.round(duration)}s video into ${parts.length} part(s)`);
-  return parts;
 }
 
 function cleanMetaText(value: unknown): string | undefined {
@@ -751,7 +651,7 @@ function metaFromInfoJson(data: Record<string, unknown>, platform: string): Soci
   };
 }
 
-export async function downloadSocialVideo(url: string): Promise<SocialVideoDownloadResult> {
+export async function downloadSocialVideo(url: string, skipAudioBoost?: boolean): Promise<SocialVideoDownloadResult> {
   mkdirSync(TMP_DIR, { recursive: true });
   const jobId = Date.now();
   const outBase = `social_${jobId}`;
@@ -768,13 +668,8 @@ export async function downloadSocialVideo(url: string): Promise<SocialVideoDownl
   ];
   const isFacebook = /facebook\.com|fb\.watch/i.test(url);
   const isThreads = /threads\.(?:com|net)/i.test(url);
-  const formats = isFacebook ? [
-    // Facebook Reels often exposes DASH as video-only AV1 + separate m4a audio.
-    // Force muxed video+audio first; avoid sd/hd "unknown" progressive picks that can become silent.
-    'bv*[vcodec!=none][height<=1280][ext=mp4]+ba[acodec!=none][ext=m4a]/bv*[vcodec!=none]+ba[acodec!=none]',
-    'bv*[vcodec!=none]+ba[acodec!=none]',
-    'b[vcodec!=none][acodec!=none][ext=mp4]/best[vcodec!=none][acodec!=none]',
-  ] : [
+  // Facebook extraction can return feed-neighbor media under the requested post's metadata.
+  const formats = isFacebook ? [] : [
     // TikTok sometimes labels HEVC/bytevc1 formats as AAC but downloads video-only.
     // Prefer progressive H264 MP4 with real audio first; only then try muxed/fallback formats.
     'b[vcodec^=h264][acodec!=none][height<=720][ext=mp4]/b[vcodec^=h264][acodec!=none][ext=mp4]/b[acodec!=none][ext=mp4]',
@@ -793,6 +688,7 @@ export async function downloadSocialVideo(url: string): Promise<SocialVideoDownl
   });
 
   let rawPath: string | undefined;
+  let facebookSourceMuted = false;
   let downloadErr: unknown;
   let ytdlpHadUsableAv = false;
   const rounds = /tiktok\.com/i.test(url) ? 4 : 1;
@@ -821,16 +717,35 @@ export async function downloadSocialVideo(url: string): Promise<SocialVideoDownl
       }
     }
   }
-  if (downloadErr && !rawPath) {
+  if ((downloadErr || isFacebook) && !rawPath) {
     const fallbackPath = path.join(TMP_DIR, `${outBase}.mp4`);
     if (isFacebook) {
-      console.warn('[SocialVideo] Facebook yt-dlp failed; retrying browser/network fallback');
-      await downloadFacebookViaBrowser(url, fallbackPath);
+      console.warn('[SocialVideo] Facebook requires source-verified browser download');
+      const facebookResult = await downloadFacebookViaBrowser(url, fallbackPath, ambiguous => facebookMissingVideoReason(url, ambiguous,
+        async () => (await checkFacebookSessionAlive()).alive && await refreshFacebookCookiesFile(),
+        () => new Promise<string>((resolve, reject) => {
+          const p = spawn(command, [...argsPrefix, ...getYtDlpCookiesArgs(url), '--no-playlist', '--skip-download', '--dump-single-json', url], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+          let stderr = '';
+          p.stderr.on('data', d => { stderr += String(d); });
+          p.on('close', code => resolve(code === 0 ? '' : stderr));
+          p.on('error', reject);
+        }),
+      ));
+      facebookSourceMuted = facebookResult.sourceMuted;
+      if (facebookSourceMuted) console.warn('[SocialVideo] Facebook confirmed muted source; allowing verified video without audio');
     } else if (isThreads) {
       console.warn('[SocialVideo] Threads yt-dlp unsupported/failed; retrying browser MP4 fallback');
       await downloadThreadsViaBrowser(url, fallbackPath);
     } else {
       if (!/tiktok\.com/i.test(url)) throw downloadErr;
+      try {
+        const data = await fetchText(url);
+        const reason = classifyTikTokData(data);
+        if (reason) throw new SocialVideoSkip(reason, tikTokSkipDetail(data));
+      } catch (err) {
+        if (err instanceof SocialVideoSkip) throw err;
+        assertJobActive();
+      }
       console.warn(`[SocialVideo] TikTok yt-dlp failed (${String(downloadErr).slice(0, 240)}); continuing to TikTok fallback chain`);
       try {
         await downloadTikTokViaBrowser(url, fallbackPath);
@@ -839,6 +754,7 @@ export async function downloadSocialVideo(url: string): Promise<SocialVideoDownl
         console.log(`[SocialVideo][Download] initialBrowserFallback=${fallbackPath} video=${hasVideo} audio=${hasAudio}`);
         if (hasVideo && hasAudio) rawPath = fallbackPath;
       } catch (err) {
+        if (err instanceof SocialVideoSkip) throw err;
         console.warn('[SocialVideo] initial TikTok browser fallback failed:', err);
       }
     }
@@ -850,11 +766,11 @@ export async function downloadSocialVideo(url: string): Promise<SocialVideoDownl
   const mediaCandidates = candidates.filter(name => !name.endsWith('.info.json'));
   const infoPath = candidates.find(name => name.endsWith('.info.json'));
   const sortedMediaCandidates = mediaCandidates.sort((a, b) => statSync(b).size - statSync(a).size);
-  const allowSilent = isSilentUploadAllowed(url);
+  const allowSilent = facebookSourceMuted || isSilentUploadAllowed(url);
   if (!rawPath) for (const candidate of sortedMediaCandidates) {
     const hasVideo = await hasVideoStream(candidate);
     const hasAudio = await hasAudioStream(candidate);
-    console.log(`[SocialVideo][Download] fallback candidate=${candidate} video=${hasVideo} audio=${hasAudio}${allowSilent ? ' (silent upload allowed for this key)' : ''}`);
+    console.log(`[SocialVideo][Download] fallback candidate=${candidate} video=${hasVideo} audio=${hasAudio}${allowSilent ? ' (silent upload allowed)' : ''}`);
     if (hasVideo && (hasAudio || allowSilent)) {
       rawPath = candidate;
       break;
@@ -899,6 +815,7 @@ export async function downloadSocialVideo(url: string): Promise<SocialVideoDownl
       console.log(`[SocialVideo][Download] browserFallback=${fallbackPath} video=${hasVideo} audio=${hasAudio}`);
       if (hasVideo && hasAudio) rawPath = fallbackPath;
     } catch (err) {
+      if (err instanceof SocialVideoSkip) throw err;
       console.warn('[SocialVideo] TikTok browser fallback failed:', err);
     }
   }
@@ -944,25 +861,39 @@ export async function downloadSocialVideo(url: string): Promise<SocialVideoDownl
       console.warn('[SocialVideo] Info JSON metadata parse failed:', err);
     }
   }
-  meta ??= await fetchSocialVideoMeta(url);
+  meta ??= isFacebook ? { platform: socialVideoLabel(url), title: 'Video' } : await fetchSocialVideoMeta(url);
   if (!meta.title && !meta.uploader) meta = { ...meta, title: url };
   meta = { ...meta, sourceUrl: url };
 
   let outPath: string | undefined;
+  let returnedSourcePath: string | undefined;
   try {
-    console.log(`[SocialVideo][Normalize] start raw=${rawPath}${allowSilent ? ' (silent upload allowed for this key)' : ''}`);
-    outPath = await normalizeForZalo(rawPath, '', allowSilent);
+    console.log(`[SocialVideo][Normalize] start raw=${rawPath}${allowSilent ? ' (silent upload allowed)' : ''}`);
+    const normalized = await normalizeForZalo(rawPath, '', allowSilent, skipAudioBoost);
+    outPath = normalized.path;
+    if (normalized.kind !== 'encoded') returnedSourcePath = normalized.path;
     console.log(`[SocialVideo][Normalize] OK out=${outPath} size=${statSync(outPath).size}`);
     if (!allowSilent && !(await hasAudioStream(outPath))) throw new Error(`Normalized social video has no audio stream; refusing to upload silent video: ${outPath}`);
-    const durationSeconds = await probeDurationSeconds(rawPath);
+    const durationSeconds = normalized.probe.durationSeconds;
     const paths = [outPath];
     meta = {
       ...meta,
       durationSeconds,
       sizeBytes: statSync(outPath).size,
     };
-    return { paths, meta };
+    return { paths, meta, requireAudio: !allowSilent };
   } finally {
-    for (const candidate of candidates) await cleanTemp(candidate);
+    for (const candidate of candidates) {
+      if (candidate !== returnedSourcePath) await cleanTemp(candidate);
+    }
   }
+}
+
+export async function stopSocialVideoQueue(deadlineMs = 20_000): Promise<void> {
+  accepting = false;
+  for (const queue of queues.values()) for (const item of queue) item.reject(new Error('Queue stopped; durable job retained'));
+  queues.clear();
+  activeController?.abort(new Error('Bridge stopping'));
+  const until = Date.now() + deadlineMs;
+  while (globalRunning && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 50));
 }

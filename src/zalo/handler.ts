@@ -1,3 +1,6 @@
+import { extractSocialPostUrls } from '../utils/socialVideoUrl.js';
+import { runDurableSocialVideoJob } from '../utils/socialVideoWorker.js';
+import { normalizeMessageId } from '../utils/messageId.js';
 import { ThreadType } from 'zca-js';
 import { createReadStream } from 'fs';
 import path from 'path';
@@ -9,15 +12,14 @@ import { store } from '../store.js';
 import { markHealth } from '../health.js';
 import { tgBot } from '../telegram/bot.js';
 import { config } from '../config.js';
-import { downloadToTemp, cleanTemp, getVideoInfo } from '../utils/media.js';
-import { extractSocialVideoUrl, enqueueSocialVideo, downloadSocialVideo, prepareTelegramVideoPaths, formatSocialVideoCaption, createSocialVideoThumbnail, withUploadTimeout } from '../utils/socialVideo.js';
-import { beginSocialVideoJob, buildSocialVideoJobPartManifest, completeSocialVideoJob, createDurableSocialVideoJob, failSocialVideoJob, hasSocialVideoJobPartManifestMismatch, listReplayableSocialVideoJobs, markSocialVideoJobPartDone, markSocialVideoJobSourcePartDone, setSocialVideoJobPartManifest, socialVideoJobPartClientId, type DurableSocialVideoJob } from '../utils/durableSocialVideoQueue.js';
-import { consumeSelfVideoMessage, consumeSelfVideoUrl, rememberSelfVideoCaption, rememberSelfVideoMessage, rememberSelfVideoUrl } from '../utils/selfVideoCaption.js';
-import { sendZaloVideoWithClientId } from '../utils/zaloSendVideoWithClientId.js';
+import { downloadToTemp, downloadToTempFromCandidates, telegramMediaBatches, cleanTemp, encodeVideoToH265, getVideoInfo } from '../utils/media.js';
+import { extractSocialVideoUrl, enqueueSocialVideo, prepareTelegramVideoPaths } from '../utils/socialVideo.js';
+import { beginSocialVideoJob, completeSocialVideoJob, createDurableSocialVideoJob, failSocialVideoJob, listReplayableSocialVideoJobs, type DurableSocialVideoJob } from '../utils/durableSocialVideoQueue.js';
+import { consumeSelfVideoMessage, consumeSelfVideoUrl } from '../utils/selfVideoCaption.js';
 import { applyMentionsHtml, formatGroupMsgHtml, formatGroupMsg, groupCaption, topicName, truncate, escapeHtml } from '../utils/format.js';
 import { msgStore, userCache, pollStore, sentMsgStore, zaloAlbumStore, type ZaloQuoteData } from '../store.js';
 import { resolveTopicDisplayName, type TopicProfile } from './topic.js';
-import { claimSocialVideoRepost, deleteSocialVideoRepostReference, getSocialVideoRepostReference, releaseSocialVideoRepost, saveSocialVideoRepostReference } from '../utils/socialVideoRepostIndex.js';
+import { canAutoRepostSocialVideoGroup } from '../utils/socialVideoPolicy.js';
 
 // ── Bank card HTML parser ────────────────────────────────────────────────────
 interface BankCardInfo {
@@ -273,7 +275,9 @@ function buildScoreText(header: string, options: Pick<PollOptions, 'content' | '
 /** Track which groups already had their member cache populated this session. */
 const _memberCacheLoaded = new Set<string>();
 
-export function setupZaloHandler(api: ZaloAPI): void {
+const scheduledDurableZaloSocialVideoRetries = new Map<string, NodeJS.Timeout>();
+
+export function setupZaloHandler(api: ZaloAPI, getCurrentApi: () => ZaloAPI | null = () => api) {
   // Pre-populate userCache for all existing group topics on startup
   for (const entry of store.all()) {
     if (entry.type === 1 /* Group */) {
@@ -283,130 +287,27 @@ export function setupZaloHandler(api: ZaloAPI): void {
   }
 
   const queuedDurableZaloSocialVideoJobs = new Set<string>();
-  const scheduledDurableZaloSocialVideoRetries = new Set<string>();
   const scheduleDurableZaloRetry = (job: DurableSocialVideoJob, delayMs: number): void => {
     if (scheduledDurableZaloSocialVideoRetries.has(job.id)) return;
-    scheduledDurableZaloSocialVideoRetries.add(job.id);
     const timer = setTimeout(() => {
       scheduledDurableZaloSocialVideoRetries.delete(job.id);
-      enqueueDurableZaloSocialVideoJob(job);
+      if (getCurrentApi() && canAutoRepostSocialVideoGroup(job.zaloId, job.threadType)) enqueueDurableZaloSocialVideoJob(job);
     }, delayMs);
+    scheduledDurableZaloSocialVideoRetries.set(job.id, timer);
     timer.unref?.();
   };
-  const runDurableZaloSocialVideoJob = async (
-    job: DurableSocialVideoJob,
-    sendOptions: { message_thread_id: number; parse_mode: 'HTML'; caption?: string },
-    saveMapping?: (sent: { message_id: number }) => void,
-  ): Promise<void> => {
-    const scope = `${job.topicId}:${job.zaloId}:${job.threadType}`;
-    const cached = getSocialVideoRepostReference('telegram', scope, job.canonicalKey);
-    if (cached) {
-      try {
-        for (const part of cached.parts) await tgBot.telegram.sendMessage(config.telegram.groupId, part.referenceUrl, sendOptions);
-        completeSocialVideoJob(job.id);
-        console.log(`[Zalo→TG][SocialVideo] Cache hit key=${job.canonicalKey} parts=${cached.parts.length}`);
-        return;
-      } catch (err) {
-        deleteSocialVideoRepostReference('telegram', scope, job.canonicalKey);
-        console.warn(`[Zalo→TG][SocialVideo] Cached reference failed key=${job.canonicalKey}; reposting`, err);
-      }
-    }
-    if (!claimSocialVideoRepost('telegram', scope, job.canonicalKey)) {
-      console.log(`[Zalo→TG][SocialVideo] Duplicate already processing key=${job.canonicalKey}`);
-      return;
-    }
-    let started = beginSocialVideoJob(job.id);
-    if (!started || started.status === 'done' || started.status === 'failed') {
-      releaseSocialVideoRepost('telegram', scope, job.canonicalKey);
-      return;
-    }
-    const localPaths: string[] = [];
-    const downloadedPaths: string[] = [];
-    const referenceParts = new Map<number, { index: number; referenceUrl: string; messageId?: number }>(Object.entries(started.sentParts ?? {}).flatMap(([index, part]) => part.referenceUrl ? [[Number(index), { index: Number(index), referenceUrl: part.referenceUrl, messageId: part.result && typeof part.result === 'object' && part.result !== null && 'message_id' in part.result ? Number((part.result as { message_id?: unknown }).message_id) : undefined }]] : []));
-    try {
-      console.log(`[Zalo→TG][SocialVideo] Downloading ${started.label}: ${started.url}`);
-      const downloaded = await downloadSocialVideo(started.url);
-      downloadedPaths.push(...downloaded.paths);
-      const preparedPaths = await prepareTelegramVideoPaths(downloaded.paths);
-      localPaths.push(...preparedPaths);
-      const currentManifest = await buildSocialVideoJobPartManifest(preparedPaths);
-      if (hasSocialVideoJobPartManifestMismatch(started, currentManifest)) {
-        console.warn(`[Zalo→TG][SocialVideo] Download changed for ${started.id}; resetting part progress`);
-        setSocialVideoJobPartManifest(started.id, currentManifest, true);
-        started = { ...started, partManifest: currentManifest, sentParts: undefined, sourceSentParts: undefined };
-        referenceParts.clear();
-      } else {
-        setSocialVideoJobPartManifest(started.id, currentManifest);
-      }
-      for (let i = 0; i < localPaths.length; i++) {
-        const partKey = String(i);
-        const partPath = localPaths[i]!;
-        const videoInfo = await getVideoInfo(partPath).catch(() => ({ durationMs: 30_000, width: 720, height: 1280 }));
-        const partCaption = formatSocialVideoCaption(downloaded.meta, localPaths.length > 1 ? `Part ${i + 1}/${localPaths.length}` : undefined);
-
-        if (!started.sentParts?.[partKey]) {
-          const sent = await tgBot.telegram.sendVideo(
-            config.telegram.groupId,
-            { source: createReadStream(partPath) },
-            { ...sendOptions, caption: escapeHtml(partCaption), duration: Math.round(videoInfo.durationMs / 1000), width: videoInfo.width, height: videoInfo.height },
-          );
-          const referenceUrl = `https://t.me/c/${String(config.telegram.groupId).replace(/^-100/, '')}/${sent.message_id}`;
-          saveMapping?.(sent);
-          referenceParts.set(i, { index: i, referenceUrl, messageId: sent.message_id });
-          markSocialVideoJobPartDone(started.id, i, String(sent.message_id), sent, referenceUrl);
-          console.log(`[Zalo→TG][SocialVideo] Sent part ${i + 1}/${localPaths.length} msgId=${sent.message_id}`);
-        }
-
-        if (started.mirrorSource === true && !started.sourceSentParts?.[partKey]) {
-          const uploaded = await withUploadTimeout(api.uploadAttachment(partPath, started.zaloId, started.threadType) as Promise<Array<{
-            fileUrl?: string;
-            normalUrl?: string;
-            hdUrl?: string;
-          }>>, `[Zalo→Zalo][SocialVideo] upload ${partKey}`);
-          const videoUrl = uploaded[0]?.fileUrl ?? uploaded[0]?.normalUrl ?? uploaded[0]?.hdUrl;
-          let thumbnailPath: string | undefined;
-          let thumbnailUrl: string | undefined;
-          try {
-            thumbnailPath = await createSocialVideoThumbnail(partPath);
-            const thumbnailUploaded = await withUploadTimeout(api.uploadAttachment(thumbnailPath, started.zaloId, started.threadType) as Promise<Array<{
-              fileUrl?: string;
-              normalUrl?: string;
-              hdUrl?: string;
-              thumbUrl?: string;
-            }>>, `[Zalo→Zalo][SocialVideo] upload thumbnail ${partKey}`);
-            thumbnailUrl = thumbnailUploaded[0]?.thumbUrl ?? thumbnailUploaded[0]?.normalUrl ?? thumbnailUploaded[0]?.hdUrl ?? thumbnailUploaded[0]?.fileUrl;
-          } finally {
-            if (thumbnailPath) await cleanTemp(thumbnailPath);
-          }
-          if (!videoUrl || !thumbnailUrl) throw new Error('Missing videoUrl/thumbUrl from uploadAttachment');
-          rememberSelfVideoUrl(videoUrl);
-          rememberSelfVideoUrl(started.url);
-          const sendResult = await sendZaloVideoWithClientId(api, {
-            msg: partCaption,
-            videoUrl,
-            thumbnailUrl,
-            duration: videoInfo.durationMs,
-            width: videoInfo.width,
-            height: videoInfo.height,
-          }, started.zaloId, started.threadType as ThreadType, socialVideoJobPartClientId(started.id, i));
-          rememberSelfVideoMessage(sendResult);
-          rememberSelfVideoCaption(sendResult, partCaption);
-          if (partCaption.trim()) sentMsgStore.markPendingSelf(started.zaloId, started.threadType as 0 | 1, partCaption);
-          markSocialVideoJobSourcePartDone(started.id, i, socialVideoJobPartClientId(started.id, i), sendResult, videoUrl);
-          console.log(`[Zalo→Zalo][SocialVideo] Sent source part ${i + 1}/${localPaths.length} result=${JSON.stringify(sendResult ?? {})}`);
-        }
-      }
-      const completed = completeSocialVideoJob(started.id);
-      if (completed?.status === 'done' && referenceParts.size === localPaths.length) {
-        saveSocialVideoRepostReference({ canonicalKey: started.canonicalKey, sourceUrl: started.url, target: 'telegram', scope, parts: [...referenceParts.values()] });
-      }
-    } finally {
-      releaseSocialVideoRepost('telegram', scope, job.canonicalKey);
-      for (const p of new Set([...downloadedPaths, ...localPaths])) await cleanTemp(p);
-    }
+  const runDurableZaloSocialVideoJob = async (job: DurableSocialVideoJob, sendOptions: { message_thread_id: number; parse_mode: 'HTML'; caption?: string }, saveMapping?: (sent: { message_id: number }) => void): Promise<void> => {
+    if (!getCurrentApi()) return;
+    const started = beginSocialVideoJob(job.id);
+    if (!started || started.operatorHold || started.status !== 'running') return;
+    if (await runDurableSocialVideoJob(getCurrentApi, started, saveMapping, sendOptions)) completeSocialVideoJob(started.id);
   };
   const enqueueDurableZaloSocialVideoJob = (job: DurableSocialVideoJob, sendOptions?: { message_thread_id: number; parse_mode: 'HTML'; caption?: string }, saveMapping?: (sent: { message_id: number }) => void): void => {
-    if (queuedDurableZaloSocialVideoJobs.has(job.id) || job.status === 'done' || job.status === 'failed') return;
+    if (!canAutoRepostSocialVideoGroup(job.zaloId, job.threadType)) {
+      console.log(`[SocialVideo][Durable] skipped disallowed topic=${job.topicId} job=${job.id}`);
+      return;
+    }
+    if (job.operatorHold || queuedDurableZaloSocialVideoJobs.has(job.id) || job.status === 'done' || job.status === 'failed' || job.status === 'skipped') return;
     queuedDurableZaloSocialVideoJobs.add(job.id);
     void enqueueSocialVideo(`zalo:${job.threadType}:${job.zaloId}`, `${job.label}:zalo`, async () => {
       try {
@@ -421,7 +322,9 @@ export function setupZaloHandler(api: ZaloAPI): void {
         }
         if (failed) {
           console.error('[SocialVideo] Auto repost failed:', err);
-          try { await api.sendMessage({ msg: 'Không tải được video từ link này.' }, failed.zaloId, failed.threadType); } catch { /* ignore */ }
+          const failureText = `Không tải được video; cần kiểm tra lại:\n${failed.url}`;
+          sentMsgStore.markPendingSelf(failed.zaloId, failed.threadType as 0 | 1, failureText);
+          try { await getCurrentApi()?.sendMessage({ msg: failureText }, failed.zaloId, failed.threadType); } catch { /* ignore */ }
         }
       }
     }, job.id).catch(err => {
@@ -430,11 +333,11 @@ export function setupZaloHandler(api: ZaloAPI): void {
     }).finally(() => queuedDurableZaloSocialVideoJobs.delete(job.id));
   };
   const replayDurableZaloSocialVideoJobs = (): void => {
-    const jobs = listReplayableSocialVideoJobs().filter(job => job.source === 'zalo' && job.target === 'telegram');
+    const jobs = listReplayableSocialVideoJobs().filter(job => job.source === 'zalo' && job.target === 'telegram' && canAutoRepostSocialVideoGroup(job.zaloId, job.threadType));
     if (jobs.length) console.log(`[SocialVideo][Durable] replaying ${jobs.length} Zalo→Telegram job(s)`);
     for (const job of jobs) enqueueDurableZaloSocialVideoJob(job);
   };
-  replayDurableZaloSocialVideoJobs();
+  if (getCurrentApi()) replayDurableZaloSocialVideoJobs();
   api.listener.on('message', async (msg: ZaloMessage) => {
 
     try {
@@ -473,10 +376,10 @@ export function setupZaloHandler(api: ZaloAPI): void {
       }
 
       let displayName = resolveTopicDisplayName({
-        type,
-        zaloId,
         senderName,
         isSelf: msg.isSelf,
+        type,
+        zaloId,
         profile: topicProfile,
       });
       let groupAvatarUrl: string | undefined;
@@ -532,25 +435,27 @@ export function setupZaloHandler(api: ZaloAPI): void {
       const { text, media } = parseContent(msg.data.content);
 
       const maybeAutoRepostSocialVideo = (rawUrl: string | undefined, source: string) => {
-        if (!rawUrl || topicId === undefined) return;
-        const videoUrl = extractSocialVideoUrl(rawUrl);
-        if (!videoUrl) return;
-        if (msg.isSelf && consumeSelfVideoUrl(videoUrl)) {
-          console.log(`[Zalo→TG][SocialVideo] Skipped self repost echo source=${source} msgId=${msg.data.msgId}`);
-          return;
+        if (!rawUrl || !canAutoRepostSocialVideoGroup(zaloId, type)) return;
+        for (const videoUrl of extractSocialPostUrls(rawUrl)) {
+          if (msg.isSelf && consumeSelfVideoUrl(videoUrl)) {
+            console.log(`[Zalo→TG][SocialVideo] Skipped self repost echo source=${source} msgId=${msg.data.msgId}`);
+            continue;
+          }
+          const sourceMessageId = normalizeMessageId(msg.data.realMsgId) ?? normalizeMessageId(msg.data.msgId) ?? normalizeMessageId(msg.data.cliMsgId);
+          if (!sourceMessageId) throw new Error('Social video message has no valid ID');
+          const job = createDurableSocialVideoJob({
+            source: 'zalo',
+            target: 'telegram',
+            sourceMessageId,
+            topicId,
+            text: rawUrl,
+            url: videoUrl,
+            zaloId,
+            threadType: type,
+            mirrorSource: true,
+          });
+          enqueueDurableZaloSocialVideoJob(job, tgOpts, saveTgMapping);
         }
-        const job = createDurableSocialVideoJob({
-          source: 'zalo',
-          target: 'telegram',
-          sourceMessageId: String(msg.data.realMsgId ?? msg.data.msgId),
-          topicId,
-          text: rawUrl,
-          url: videoUrl,
-          zaloId,
-          threadType: type,
-          mirrorSource: true,
-        });
-        enqueueDurableZaloSocialVideoJob(job, tgOpts, saveTgMapping);
       };
 
       // ── 1. Plain text ──────────────────────────────────────────────────────
@@ -573,6 +478,7 @@ export function setupZaloHandler(api: ZaloAPI): void {
           ? applyMentionsHtml(truncate(body), mentions)
           : escapeHtml(truncate(body));
         const tgText = formatGroupMsgHtml(senderName, bodyHtml);
+        maybeAutoRepostSocialVideo(body, 'text');
         const sent = await tgBot.telegram.sendMessage(
           config.telegram.groupId,
           tgText,
@@ -582,7 +488,6 @@ export function setupZaloHandler(api: ZaloAPI): void {
         console.log(`[Zalo?TG] Text sent OK msgId=${msg.data.msgId} tgMsgId=${sent.message_id}`);
         markHealth({ status: 'ok', lastZaloToTgSuccessAt: new Date().toISOString() });
 
-        maybeAutoRepostSocialVideo(body, 'text');
         return;
       }
 
@@ -601,95 +506,41 @@ export function setupZaloHandler(api: ZaloAPI): void {
         // Caption attached to the photo by the sender (Zalo stores it in description)
         const photoCaption = media.description?.trim() || undefined;
 
-        const childnumber: number = (media as { childnumber?: number }).childnumber ?? 0;
-        const albumKey = `${zaloId}:${msg.data.uidFrom}`;
-
-        // If childnumber > 0 OR there's already a buffer for this key → album mode
-        const hasBuffer = (typeof zaloAlbumStore as unknown as { _has?: (k: string) => boolean })._has?.(albumKey);
-        void hasBuffer; // unused, we detect via the add callback
-
+        const albumKey = `${type}:${zaloId}:${msg.data.uidFrom}`;
         zaloAlbumStore.add(
-          albumKey,
-          url,
-          zaloMsgIds[0],
-          { senderName, topicId, tgBase, zaloQuote: zaloQuoteData },
+          albumKey, url, zaloMsgIds,
+          { senderName, topicId, tgBase, zaloQuote: zaloQuoteData, caption: photoCaption },
           async (buf) => {
-            if (buf.urls.length === 1) {
-              // Single photo — send normally
-              const singleUrl = buf.urls[0]!;
-              const localPath = await downloadToTemp(singleUrl, `photo_${Date.now()}.jpg`);
-              const stream = createReadStream(localPath);
-              try {
-                const sent = await tgBot.telegram.sendPhoto(
-                  config.telegram.groupId,
-                  { source: stream },
-                  {
-                    ...buf.tgBase,
-                    parse_mode: 'HTML' as const,
-                    caption: photoCaption
-                      ? `${groupCaption(buf.senderName)}
-${escapeHtml(photoCaption)}`
-                      : groupCaption(buf.senderName),
-                  },
-                );
-                markHealth({ status: 'ok', lastZaloToTgSuccessAt: new Date().toISOString() });
-                msgStore.save(sent.message_id, buf.zaloMsgIds, {
-                  msgId: buf.zaloMsgIds[0]!,
-                  cliMsgId: '',
-                  uidFrom: msg.data.uidFrom,
-                  ts: msg.data.ts,
-                  msgType,
-                  content: msg.data.content as string | Record<string, unknown>,
-                  ttl: msg.data.ttl ?? 0,
-                  zaloId,
-                  threadType: type,
-                });
-              } finally { await cleanTemp(localPath); }
-            } else {
-              // Multi-photo album — download all and send as media group
+            for (const batch of telegramMediaBatches(buf.items)) {
               const localPaths: string[] = [];
               try {
-                for (const u of buf.urls) {
-                  localPaths.push(await downloadToTemp(u, `photo_${Date.now()}.jpg`));
+                for (const item of batch) {
+                  localPaths.push(await downloadToTempFromCandidates([item.url, ...item.fallbackUrls], `photo_${Date.now()}.jpg`));
                 }
-                const captionText = photoCaption
-                  ? `${groupCaption(buf.senderName)}
-${escapeHtml(photoCaption)}`
+                const caption = buf.caption
+                  ? `${groupCaption(buf.senderName)}\n${escapeHtml(buf.caption)}`
                   : groupCaption(buf.senderName);
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                const mediaItems: any[] = localPaths.map((lp, i) => ({
-                  type: 'photo',
-                  media: { source: createReadStream(lp) },
-                  ...(i === 0 && captionText ? { caption: captionText, parse_mode: 'HTML' } : {}),
-                }));
-                const sentMsgs = await tgBot.telegram.sendMediaGroup(
-                  config.telegram.groupId,
-                  mediaItems,
-                  { message_thread_id: buf.topicId } as Parameters<typeof tgBot.telegram.sendMediaGroup>[2],
-                );
-                // Save mapping for first photo (for reply chain)
-                if (sentMsgs.length > 0) {
-                  msgStore.save(sentMsgs[0]!.message_id, buf.zaloMsgIds, {
-                    msgId: buf.zaloMsgIds[0]!,
-                    cliMsgId: '',
-                    uidFrom: msg.data.uidFrom,
-                    ts: msg.data.ts,
-                    msgType,
-                    content: msg.data.content as string | Record<string, unknown>,
-                    ttl: msg.data.ttl ?? 0,
-                    zaloId,
-                    threadType: type,
-                  });
-                }
+                const sent = batch.length === 1
+                  ? [await tgBot.telegram.sendPhoto(config.telegram.groupId, { source: createReadStream(localPaths[0]!) }, {
+                    ...buf.tgBase, caption, parse_mode: 'HTML',
+                  })]
+                  : await tgBot.telegram.sendMediaGroup(config.telegram.groupId, localPaths.map((lp, i) => ({
+                    type: 'photo' as const, media: { source: createReadStream(lp) },
+                    ...(i === 0 ? { caption, parse_mode: 'HTML' as const } : {}),
+                  })), buf.tgBase);
+                sent.forEach((message, i) => {
+                  const item = batch[i]!;
+                  if (item.quote) msgStore.save(message.message_id, item.msgIds, item.quote);
+                });
+                markHealth({ status: 'ok', lastZaloToTgSuccessAt: new Date().toISOString() });
               } finally {
                 for (const lp of localPaths) await cleanTemp(lp);
               }
             }
           },
+          [media.href, media.thumb].filter((u): u is string => !!u && u !== url),
         );
 
-        // Peek: if childnumber === 0 and no existing buffer, timer fires immediately
-        // (actually always deferred 600ms — that's fine)
         return;
       }
 
@@ -759,19 +610,21 @@ ${escapeHtml(photoCaption)}`
         }
 
         const downloadedPath = await downloadToTemp(url, `video_${Date.now()}.mp4`);
+        let encodedPath: string | undefined;
         let localPaths: string[] = [];
         try {
-          localPaths = await prepareTelegramVideoPaths([downloadedPath]);
+          encodedPath = await encodeVideoToH265(downloadedPath, { prefix: 'zalo_video_h265', purpose: 'direct-zalo', requireAudio: false });
+          localPaths = await prepareTelegramVideoPaths([encodedPath], false);
           for (let i = 0; i < localPaths.length; i++) {
             const partPath = localPaths[i]!;
             const videoInfo = await getVideoInfo(partPath).catch(() => ({ durationMs: 30_000, width: 720, height: 1280 }));
             const partCaption = localPaths.length > 1 ? `Part ${i + 1}/${localPaths.length}` : undefined;
             const sent = await tgBot.telegram.sendVideo(config.telegram.groupId, { source: createReadStream(partPath) }, { ...tgOpts, ...(partCaption ? { caption: partCaption } : {}), duration: Math.round(videoInfo.durationMs / 1000), width: videoInfo.width, height: videoInfo.height });
             saveTgMapping(sent);
-            console.log(`[Zalo→TG] Video sent part ${i + 1}/${localPaths.length} OK msgId=${sent.message_id}`);
+            console.log(`[Zalo→TG][Video][H265] Video sent part ${i + 1}/${localPaths.length} OK msgId=${sent.message_id}`);
           }
         } finally {
-          for (const p of new Set([downloadedPath, ...localPaths])) await cleanTemp(p);
+          for (const p of new Set([downloadedPath, encodedPath, ...localPaths].filter((p): p is string => Boolean(p)))) await cleanTemp(p);
         }
         return;
       }
@@ -860,13 +713,13 @@ ${escapeHtml(photoCaption)}`
         const safeHref = escapeHtml(href);
         const safeTitle = escapeHtml(title ?? href);
         const linkText = `${groupCaption(senderName)}\n<a href="${safeHref}">${safeTitle}</a>\n${safeHref}`;
+        maybeAutoRepostSocialVideo(rawContent, 'link');
         const sent = await tgBot.telegram.sendMessage(config.telegram.groupId, linkText, {
           ...tgBase,
           parse_mode: 'HTML',
           link_preview_options: { is_disabled: false },
         });
         saveTgMapping(sent);
-        maybeAutoRepostSocialVideo(socialHref ?? href, 'link');
         return;
       }
 
@@ -962,20 +815,13 @@ ${escapeHtml(photoCaption)}`
           }
         }
 
+        maybeAutoRepostSocialVideo([href, media.description, media.params].filter(Boolean).join('\n'), 'webcontent');
         const sent = await tgBot.telegram.sendMessage(config.telegram.groupId, caption, {
           ...tgBase,
           parse_mode: 'HTML',
           link_preview_options: { is_disabled: false },
         });
         saveTgMapping(sent);
-        maybeAutoRepostSocialVideo(
-          extractSocialVideoUrl([
-            href,
-            media.description,
-            media.params,
-          ].filter((value): value is string => Boolean(value)).join('\n')),
-          'webcontent',
-        );
         return;
       }
 
@@ -1495,4 +1341,12 @@ ${escapeHtml(photoCaption)}`
       console.error('[ZaloHandler] GroupEvent error:', err);
     }
   });
+  return {
+    enqueue: enqueueDurableZaloSocialVideoJob,
+    replay: replayDurableZaloSocialVideoJobs,
+    stopRetries: () => {
+      for (const timer of scheduledDurableZaloSocialVideoRetries.values()) clearTimeout(timer);
+      scheduledDurableZaloSocialVideoRetries.clear();
+    },
+  };
 }

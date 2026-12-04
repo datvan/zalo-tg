@@ -1,7 +1,9 @@
+import { jobFetch as fetch, bindPageToJob } from './jobContext.js';
 import { createWriteStream, readFileSync, writeFileSync, unlinkSync } from 'fs';
 import { spawn } from 'child_process';
 import { Readable } from 'stream';
 import { facebookCookieHeader, getFacebookBrowser } from './facebookBrowserSession.js';
+import { classifyFacebookFailure, SocialVideoSkip } from './socialVideoClassification.js';
 
 async function downloadWithFetch(url: string, outPath: string): Promise<void> {
   const cookie = await facebookCookieHeader();
@@ -34,8 +36,27 @@ function decodeFacebookEscapedUrl(value: string): string {
 
 type DashCandidate = { url: string; bandwidth: number; width: number; height: number };
 
-function extractDashStreams(html: string, targetAspect?: number): { video?: DashCandidate; audio?: DashCandidate } {
-  const representations = [...html.matchAll(/"mime_type":"(video|audio)\\\/mp4"[\s\S]{0,1600}?"base_url":"(https?:\\\/\\\/[^"]+)"[\s\S]{0,600}?(?="representation_id"|"mime_type"|$)/g)]
+export function extractDashStreams(html: string, targetAspect?: number, targetId?: string): { video?: DashCandidate; audio?: DashCandidate; audioAvailability?: string } {
+  let audioAvailability: string | undefined;
+  if (targetId) {
+    const targetRepresentations: unknown[] = [];
+    const visit = (value: unknown): void => {
+      if (!value || typeof value !== 'object') return;
+      const node = value as Record<string, unknown>;
+      if (node.id === targetId && typeof node.audio_availability === 'string') audioAvailability = node.audio_availability;
+      if (node.video_id === targetId && Array.isArray(node.representations)) targetRepresentations.push(...node.representations);
+      for (const child of Object.values(node)) visit(child);
+    };
+    for (const script of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
+      try { visit(JSON.parse(script[1])); } catch { /* executable scripts are not hydration JSON */ }
+    }
+    // Feed neighbors can carry valid audio even when the requested reel is muted.
+    // Only representations explicitly owned by the requested video may supply audio.
+    html = JSON.stringify(targetRepresentations).replace(/\//g, '\\/');
+  }
+  // Read fields within one representation. Segment arrays can exceed 600 characters;
+  // requiring the next representation nearby used to drop valid audio tracks.
+  const representations = [...html.matchAll(/"mime_type":"(video|audio)\\\/mp4"[^{}]*?"base_url":"(https?:\\\/\\\/[^"]+)"[^{}]*/g)]
     .map(match => {
       const raw = match[0];
       const mime = match[1];
@@ -58,7 +79,7 @@ function extractDashStreams(html: string, targetAspect?: number): { video?: Dash
     ? videos.filter(x => x.width > 0 && x.height > 0 && aspectMatches(x.width / x.height, targetAspect))
     : [];
   const ranked = (matching.length ? matching : videos).sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth));
-  return { video: ranked[0], audio: audios[0] };
+  return { video: ranked[0], audio: audios[0], audioAvailability };
 }
 
 async function muxAudioVideo(videoPath: string, audioPath: string, outPath: string): Promise<void> {
@@ -99,21 +120,8 @@ function mediaResponseSummary(value: string, len: number, ct: string): { host: s
   };
 }
 
-function bestSeenAv(seen: Array<{ url: string; len: number; ct: string }>): { video?: string; audio?: string } {
-  const video = seen
-    .filter(x => /video\/mp4/i.test(x.ct) && x.len > 300_000)
-    .sort((a, b) => b.len - a.len)[0]?.url;
-  const audio = seen
-    .filter(x => /audio\/mp4/i.test(x.ct) && x.len > 20_000)
-    .sort((a, b) => b.len - a.len)[0]?.url;
-  return {
-    video: video ? fullFacebookMediaUrl(video) : undefined,
-    audio: audio ? fullFacebookMediaUrl(audio) : undefined,
-  };
-}
-
 function fbCandidateUrl(url: string): string {
-  const m = url.match(/story_fbid=(\d+)/i) ?? url.match(/\/(?:reel|watch)\/(\d+)/i);
+  const m = url.match(/\/(?:reel|watch)\/(\d+)/i);
   if (m?.[1]) return `https://www.facebook.com/reel/${m[1]}`;
   return url;
 }
@@ -130,10 +138,68 @@ function extractFacebookVideoId(url: string): string | undefined {
     const u = new URL(url);
     const pathId = u.pathname.match(/\/(?:reel|videos|watch)\/(\d{6,})/i)?.[1];
     if (pathId) return pathId;
-    const paramId = u.searchParams.get('v') ?? u.searchParams.get('story_fbid');
+    const paramId = u.searchParams.get('v');
     if (paramId && /^\d{6,}$/.test(paramId)) return paramId;
   } catch { /* ignore */ }
   return undefined;
+}
+
+export function facebookVideoResolution(url: string, html: string): { id?: string; ambiguous: boolean } {
+  const directId = extractFacebookVideoId(url);
+  if (directId) return { id: directId, ambiguous: false };
+  const parsed = new URL(url);
+  const postId = parsed.searchParams.get('story_fbid')
+    ?? parsed.pathname.match(/\/posts\/(?:[^/]+\/)?(\d+)\/?$/)?.[1]
+    ?? parsed.pathname.match(/^\/groups\/[^/]+\/permalink\/(\d+)\/?$/)?.[1];
+  if (!postId) return { ambiguous: false };
+  const ids = new Set<string>();
+  const collect = (value: unknown): void => {
+    if (!value || typeof value !== 'object') return;
+    const node = value as Record<string, unknown>;
+    if (node.__typename === 'Video' && typeof node.id === 'string' && /^\d+$/.test(node.id)) ids.add(node.id);
+    for (const child of Object.values(node)) collect(child);
+  };
+  const visit = (value: unknown): void => {
+    if (!value || typeof value !== 'object') return;
+    const node = value as Record<string, unknown>;
+    // A post can contain feed recommendations; only its own attachments identify the video.
+    if (node.post_id === postId) collect(node.attachments);
+    for (const child of Object.values(node)) visit(child);
+  };
+  for (const script of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
+    try { visit(JSON.parse(script[1])); } catch { /* executable script */ }
+  }
+  return { id: ids.size === 1 ? [...ids][0] : undefined, ambiguous: ids.size > 1 };
+}
+
+export function resolveFacebookVideoId(url: string, html: string): string | undefined {
+  return facebookVideoResolution(url, html).id;
+}
+
+export async function facebookMissingVideoReason(url: string, ambiguous: boolean, authenticated: () => Promise<boolean>, probe: () => Promise<string>): Promise<'not-video' | undefined> {
+  let pathMatch = false;
+  let auth: string = 'not checked';
+  let stderr = '';
+  const safeLog = (value: string) => value.replace(/(?:cookie|authorization)[^\r\n]*/gi, '[redacted]')
+    .replace(/\S+\t(?:TRUE|FALSE)\t[^\r\n]*/gi, '[redacted]')
+    .replace(/\b(?:c_user|xs|datr|sb)=[^\s;]+/gi, '[redacted]')
+    .replace(/https?:\/\/\S+/gi, '[url]')
+    .replace(/[\r\n]+/g, ' ').slice(0, 160);
+  try {
+    pathMatch = /\/(?:share\/p|posts|permalink)\/|\/story\.php$/i.test(new URL(url).pathname);
+    if (ambiguous || !pathMatch) return undefined;
+    auth = String(await authenticated());
+    if (auth !== 'true') return undefined;
+    stderr = await probe();
+    return classifyFacebookFailure(stderr, true) === 'not-video' ? 'not-video' : undefined;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (auth === 'not checked') auth = `error: ${message}`;
+    else stderr = `error: ${message}`;
+    return undefined;
+  } finally {
+    console.warn(`[SocialVideo] FB missing-video check: ambiguous=${ambiguous} pathMatch=${pathMatch} authenticated=${safeLog(auth)} probe=${safeLog(stderr)}`);
+  }
 }
 
 export function facebookUnavailablePageReason(state: { title?: string; bodyHint?: string }): string | undefined {
@@ -187,9 +253,21 @@ async function captureTargetFingerprint(page: import('puppeteer').Page): Promise
   let frameHash: string | undefined;
   let frameHashAtSeconds: number | undefined;
   for (let i = 0; i < 10 && !frameHash; i++) {
-    const captured = await page.evaluate(() => {
+    const captured = await page.evaluate(async () => {
       const v = document.querySelector('video') as HTMLVideoElement | null;
       if (!v || v.readyState < 2 || !v.videoWidth) return undefined;
+      // Freeze a decoded frame: playback currentTime can run ahead of the canvas pixels.
+      v.pause();
+      const atSeconds = Math.min(0.5, v.duration / 2);
+      if (!Number.isFinite(atSeconds)) return undefined;
+      if (Math.abs(v.currentTime - atSeconds) > 0.001) {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => { v.removeEventListener('seeked', done); reject(new Error('Frame seek timed out')); }, 3000);
+          const done = () => { clearTimeout(timer); resolve(); };
+          v.addEventListener('seeked', done, { once: true });
+          v.currentTime = atSeconds;
+        });
+      }
       const SIZE = 8;
       const canvas = document.createElement('canvas');
       canvas.width = SIZE;
@@ -278,6 +356,8 @@ async function computeFrameHash(filePath: string, atSeconds: number): Promise<st
   });
 }
 
+export const FRAME_HASH_MAX_DISTANCE = 20;
+
 function hammingDistanceHex(a: string, b: string): number {
   const xor = BigInt('0x' + a) ^ BigInt('0x' + b);
   return xor.toString(2).split('').filter(c => c === '1').length;
@@ -307,9 +387,10 @@ async function probeHasAudio(filePath: string): Promise<boolean> {
   });
 }
 
-export async function downloadFacebookViaBrowser(url: string, outPath: string): Promise<void> {
+export async function downloadFacebookViaBrowser(url: string, outPath: string, missingVideoReason?: (ambiguous: boolean) => Promise<'not-video' | undefined>): Promise<{ sourceMuted: boolean }> {
   const browser = await getFacebookBrowser();
   const page = await browser.newPage();
+  const detachJobSignal = bindPageToJob(page);
   try {
     await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125 Safari/537.36');
     await page.setViewport({ width: 1280, height: 900 });
@@ -325,6 +406,7 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string): 
     });
     const targets = [url, fbCandidateUrl(url), url.replace('www.facebook.com', 'm.facebook.com')];
     let targetId: string | undefined;
+    let ambiguous = false;
     let domSrc: string | undefined;
     let driftedAwayFromTarget = false;
     for (const target of [...new Set(targets)]) {
@@ -334,6 +416,15 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string): 
         navigated = true;
       } catch { /* keep trying */ }
       if (!navigated) continue;
+      const resolution = facebookVideoResolution(page.url(), await page.content());
+      ambiguous ||= resolution.ambiguous;
+      if (ambiguous) break;
+      const resolvedId = resolution.id;
+      if (resolvedId && !extractFacebookVideoId(page.url())) {
+        // The post surface can gate playback even when its attached public reel is playable.
+        targetId = resolvedId;
+        await page.goto(`https://www.facebook.com/reel/${resolvedId}/`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      }
       const pageState = await page.evaluate(() => ({
         title: document.title,
         bodyHint: document.body?.innerText?.slice(0, 2000),
@@ -343,7 +434,7 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string): 
       if (unavailableReason) {
         throw new Error(`Facebook browser fallback: ${unavailableReason}; link may be private, removed, or unavailable for current session (url=${page.url()}).`);
       }
-      targetId ??= extractFacebookVideoId(page.url());
+      targetId ??= resolvedId ?? extractFacebookVideoId(page.url());
       for (let i = 0; i < 35 && !domSrc; i++) {
         const state = await page.evaluate(() => {
           const bodyHint = document.body?.innerText?.slice(0, 2000);
@@ -372,7 +463,7 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string): 
         // found yet) can carry the SPA route to a different, unrelated video. If that happens,
         // stop immediately instead of scrolling further away from the target.
         if (targetId) {
-          const currentId = extractFacebookVideoId(page.url());
+          const currentId = resolveFacebookVideoId(page.url(), await page.content());
           if (currentId && currentId !== targetId) {
             console.warn(`[SocialVideo] Facebook browser fallback: feed auto-advanced from target id=${targetId} to id=${currentId} — stopping scroll`);
             driftedAwayFromTarget = true;
@@ -387,10 +478,15 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string): 
       throw new Error(`Facebook browser fallback: page navigated away from the target video (id=${targetId}) — refusing to upload unrelated content instead of guessing.`);
     }
     if (targetId) {
-      const finalId = extractFacebookVideoId(page.url());
+      const finalId = resolveFacebookVideoId(page.url(), await page.content());
       if (finalId && finalId !== targetId) {
         throw new Error(`Facebook browser fallback: final page id=${finalId} does not match target id=${targetId} — refusing to upload unrelated content instead of guessing.`);
       }
+    }
+    if (!targetId) {
+      const reason = await missingVideoReason?.(ambiguous);
+      if (reason) throw new SocialVideoSkip(reason);
+      throw new Error('Facebook source video ID could not be verified; refusing to guess');
     }
 
     // The Reels surface renders the target video PLUS the next-in-feed item's <video> element
@@ -408,14 +504,12 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string): 
       throw new Error('Facebook browser fallback could not establish a target video fingerprint (page loaded too slowly or the video element never reported metadata) — refusing to guess at which candidate is correct.');
     }
 
-    const dash = extractDashStreams(await page.content().catch(() => ''), fingerprint.aspect);
+    const dash = extractDashStreams(await page.content().catch(() => ''), fingerprint.aspect, targetId);
+    const sourceMuted = Boolean(targetId && dash.audioAvailability === 'AVAILABLE_BUT_MUTED');
     console.warn(`[SocialVideo] Facebook DASH manifest scan: video=${dash.video ? `found ${dash.video.width}x${dash.video.height}` : 'missing'} audio=${dash.audio ? `found bw=${dash.audio.bandwidth}` : 'missing'}`);
 
-    const rankedVideoCandidates = [
-      ...(domSrc ? [domSrc] : []),
-      ...(dash.video ? [dash.video.url] : []),
-      ...seen.filter(x => /video\/mp4/i.test(x.ct) && x.len > 300_000).sort((a, b) => b.len - a.len).map(x => fullFacebookMediaUrl(x.url)),
-    ];
+    if (!dash.video) throw new Error(`Facebook target ${targetId} has no owned video stream; refusing feed-neighbor media`);
+    const rankedVideoCandidates = [dash.video.url];
     const seenTop = seen
       .sort((a, b) => b.len - a.len)
       .slice(0, 8)
@@ -445,7 +539,7 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string): 
           const candidateHash = await computeFrameHash(tmpVideoPath, fingerprint.frameHashAtSeconds);
           if (candidateHash !== undefined) {
             const distance = hammingDistanceHex(candidateHash, fingerprint.frameHash);
-            if (distance > 12) {
+            if (distance > FRAME_HASH_MAX_DISTANCE) {
               console.warn(`[SocialVideo] Facebook browser fallback: discarding candidate — frame hash distance=${distance}/64 (aspect+duration matched but visual content did not), url=${candidateUrl.slice(0, 100)}`);
               try { unlinkSync(tmpVideoPath); } catch { /* ignore */ }
               continue;
@@ -475,14 +569,14 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string): 
         // The winning candidate is already a muxed AV file (can happen for non-Reels posts) —
         // use it as-is.
         writeFileSync(outPath, readFileSync(acceptedVideoPath));
-        return;
+        return { sourceMuted };
       }
-      const audioUrl = dash.audio?.url ?? bestSeenAv(seen).audio;
+      const audioUrl = sourceMuted ? undefined : dash.audio?.url;
       if (!audioUrl) {
         // No audio anywhere for this content — hand back the (verified-correct) silent video
         // as-is; the caller's own hasAudioStream() gate decides whether to accept it.
         writeFileSync(outPath, readFileSync(acceptedVideoPath));
-        return;
+        return { sourceMuted };
       }
       const audioPath = `${outPath}.audio.m4a`;
       try {
@@ -492,10 +586,12 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string): 
       } finally {
         try { unlinkSync(audioPath); } catch { /* ignore */ }
       }
+      return { sourceMuted };
     } finally {
       try { unlinkSync(acceptedVideoPath); } catch { /* ignore */ }
     }
   } finally {
+    detachJobSignal();
     await page.close().catch(() => undefined);
   }
 }

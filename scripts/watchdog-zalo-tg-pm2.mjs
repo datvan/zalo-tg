@@ -1,15 +1,20 @@
+import { recoveryDecision } from '../dist/utils/recoveryPolicy.js';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Telegram } from 'telegraf';
+import https from 'node:https';
+import http from 'node:http';
+import { config } from '../dist/config.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const dataDir = path.join(root, 'data');
+const dataDir = path.resolve(root, process.env.DATA_DIR || 'data');
 const logPath = path.join(dataDir, 'watchdog-pm2.log');
 const healthPath = path.join(dataDir, 'health.json');
 const app = process.env.ZALO_TG_PM2_APP || 'zalo-tg';
 const maxHealthAgeMs = Number(process.env.WATCHDOG_MAX_HEALTH_AGE_MS || 3 * 60_000);
-const maxJobAgeMs = Number(process.env.WATCHDOG_MAX_JOB_AGE_MS || 5 * 60_000);
+const maxJobAgeMs = Number(process.env.WATCHDOG_MAX_JOB_AGE_MS || (Number(process.env.SOCIAL_JOB_TIMEOUT_MS || 12 * 60_000) + 3 * 60_000));
 const minRestartGapMs = Number(process.env.WATCHDOG_MIN_RESTART_GAP_MS || 2 * 60_000);
 const maxZaloEventAgeMs = Number(process.env.WATCHDOG_MAX_ZALO_EVENT_AGE_MS || 3 * 60 * 60_000);
 const minZaloRuntimeBeforeStaleMs = Number(process.env.WATCHDOG_MIN_ZALO_RUNTIME_BEFORE_STALE_MS || 30 * 60_000);
@@ -19,6 +24,9 @@ const maxTrafficSilenceMs = Number(process.env.WATCHDOG_MAX_TRAFFIC_SILENCE_MS |
 const activeStartHour = Number(process.env.WATCHDOG_ACTIVE_START_HOUR || 8);
 const activeEndHour = Number(process.env.WATCHDOG_ACTIVE_END_HOUR || 23);
 const markerPath = path.join(dataDir, 'watchdog-pm2-last-restart.txt');
+const pollingStatePath = path.join(dataDir, 'watchdog-telegram-polling.json');
+const maxPollAgeMs = 5 * 60_000;
+const maxProbeGapMs = 3 * 60_000;
 const pm2Script = path.join(path.dirname(process.execPath), 'node_modules', 'pm2', 'bin', 'pm2');
 
 mkdirSync(dataDir, { recursive: true });
@@ -34,6 +42,7 @@ function pm2(args) {
     cwd: root,
     encoding: 'utf8',
     windowsHide: true,
+    timeout: 45_000,
   }).trim();
 }
 
@@ -84,7 +93,7 @@ catch (err) { log(`PM2 jlist failed: ${err?.message || err}`); process.exit(2); 
 
 if (!proc) {
   log(`PM2 app missing: ${app}; trying start via pm2 start dist/index.js --name ${app}`);
-  try { pm2(['start', 'dist/index.js', '--name', app]); markRestart(); log('START OK'); } catch (err) { log(`START FAILED: ${err?.message || err}`); process.exitCode = 2; }
+  try { pm2(['start', 'dist/index.js', '--name', app, '--interpreter', process.execPath, '--restart-delay', '5000']); markRestart(); log('START OK'); } catch (err) { log(`START FAILED: ${err?.message || err}`); process.exitCode = 2; }
   process.exit();
 }
 
@@ -113,27 +122,46 @@ const zaloEventAge = ageMs(h.lastZaloEventAt || h.lastZaloToTgSuccessAt);
 const tgActiveAge = Math.min(ageMs(h.lastTelegramUpdateAt), ageMs(h.lastTgToZaloSuccessAt));
 const trafficAge = ageMs(h.lastTrafficAt || h.lastZaloEventAt || h.lastTelegramUpdateAt || h.lastTgToZaloSuccessAt || h.lastZaloToTgSuccessAt);
 const hasZaloEverWorked = !!(h.lastZaloEventAt || h.lastZaloToTgSuccessAt);
-const tgSideActive = Number.isFinite(tgActiveAge) && tgActiveAge <= maxTgActiveAgeMs;
 const hasTelegramEverWorked = !!(h.lastTelegramUpdateAt || h.lastTgToZaloSuccessAt);
-const localHour = new Date().getHours();
-const inActiveHours = activeStartHour <= activeEndHour ? (localHour >= activeStartHour && localHour <= activeEndHour) : (localHour >= activeStartHour || localHour <= activeEndHour);
-const bothDirectionsSilent = hasTelegramEverWorked && hasZaloEverWorked && tgActiveAge > maxBidirectionalSilenceMs && zaloEventAge > maxBidirectionalSilenceMs;
-const zaloWarmEnough = Number.isFinite(zaloStartedAge) && zaloStartedAge >= minZaloRuntimeBeforeStaleMs;
+const hasTrafficEverWorked = !!(h.lastTrafficAt || hasZaloEverWorked || hasTelegramEverWorked);
+const tgSideActive = Number.isFinite(tgActiveAge) && tgActiveAge <= maxTgActiveAgeMs;
+const tgPollAge = h.pid === proc.pid ? ageMs(h.lastTelegramPollAt) : Infinity;
+const processAge = Date.now() - Number(proc.pm2_env?.pm_uptime);
+const processKey = `${proc.pid}:${proc.pm2_env?.pm_uptime}`;
+let pendingCount;
+let pollingState;
+try {
+  const telegram = new Telegram(config.telegram.token, {
+    apiRoot: config.telegram.localServer || 'https://api.telegram.org',
+    agent: config.telegram.localServer?.startsWith('http:') ? new http.Agent({ family: 4 }) : new https.Agent({ family: 4 }),
+  });
+  const info = await telegram.callApi('getWebhookInfo', {}, { signal: AbortSignal.timeout(10_000) });
+  if (!Number.isSafeInteger(info.pending_update_count) || info.pending_update_count < 0) throw new Error('invalid pending count');
+  pendingCount = info.pending_update_count;
+  let previous;
+  try { previous = JSON.parse(readFileSync(pollingStatePath, 'utf8')); } catch { /* First check starts a new observation. */ }
+  const now = Date.now();
+  if (pendingCount > 0 && processAge > maxPollAgeMs) {
+    const consecutive = previous?.processKey === processKey
+      && Number.isFinite(previous.checkedAt) && now >= previous.checkedAt && now - previous.checkedAt <= maxProbeGapMs
+      && Number.isSafeInteger(previous.pendingCount) && previous.pendingCount > 0 && pendingCount >= previous.pendingCount
+      && Number.isFinite(previous.since) && previous.since <= previous.checkedAt;
+    pollingState = { processKey, checkedAt: now, pendingCount, since: consecutive ? previous.since : now };
+  }
+} catch {
+  // Telegram errors can include the request URL/token. Never log the raw error.
+  log('WARN Telegram getWebhookInfo failed; backlog evidence reset');
+}
+try { writeFileSync(pollingStatePath, JSON.stringify(pollingState || {}), 'utf8'); }
+catch { log('WARN Telegram polling observation could not be saved'); }
 
-if (zaloWarmEnough && inActiveHours && bothDirectionsSilent) {
-  restart(`bidirectional-half-dead tgActiveAge=${sec(tgActiveAge)} zaloEventAge=${sec(zaloEventAge)} healthAge=${sec(updatedAge)} activeHour=${localHour}`);
+if (processAge > maxPollAgeMs && (tgPollAge > maxPollAgeMs || (pollingState && Date.now() - pollingState.since >= maxPollAgeMs))) {
+  restart(`telegram-polling-stuck pending=${pendingCount ?? 'unknown'} tgPollAge=${sec(tgPollAge)} backlogAge=${pollingState ? sec(Date.now() - pollingState.since) : 'none'}`);
   process.exit();
 }
-
-if (zaloWarmEnough && inActiveHours && trafficAge > maxTrafficSilenceMs) {
-  restart(`bridge-traffic-stale trafficAge=${sec(trafficAge)} healthAge=${sec(updatedAge)} activeHour=${localHour}`);
-  process.exit();
-}
-
-if (hasZaloEverWorked && zaloWarmEnough && tgSideActive && zaloEventAge > maxZaloEventAgeMs) {
-  restart(`zalo-listener-stale zaloEventAge=${sec(zaloEventAge)} tgActiveAge=${sec(tgActiveAge)} startedAge=${sec(zaloStartedAge)}`);
-  process.exit();
-}
+const decision = recoveryDecision(h, Date.now(), { maxZaloEventAgeMs, minZaloRuntimeBeforeStaleMs, maxTgActiveAgeMs, maxBidirectionalSilenceMs, maxTrafficSilenceMs, activeStartHour, activeEndHour });
+if (decision?.confirmed) { restart(decision.reason); process.exit(); }
+if (decision) log(`SUSPECT ${decision.reason}; quiet traffic alone does not prove failure`);
 
 if (h.queueRunning && h.currentJobStartedAt) {
   const jobAge = ageMs(h.currentJobStartedAt);
@@ -143,4 +171,4 @@ if (h.queueRunning && h.currentJobStartedAt) {
   }
 }
 
-log(`OK pm2=online pid=${proc.pid} healthAge=${sec(updatedAge)} trafficAge=${sec(trafficAge)} tgActiveAge=${sec(tgActiveAge)} zaloEventAge=${sec(zaloEventAge)} queue=${h.queueRunning ? 'running' : 'idle'} len=${h.queueLength || 0}`);
+log(`OK pm2=online pid=${proc.pid} healthAge=${sec(updatedAge)} trafficAge=${sec(trafficAge)} pending=${pendingCount ?? 'unknown'} tgPollAge=${sec(tgPollAge)} zaloEventAge=${sec(zaloEventAge)} queue=${h.queueRunning ? 'running' : 'idle'} len=${h.queueLength || 0}`);

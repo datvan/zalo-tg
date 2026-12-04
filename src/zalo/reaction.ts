@@ -1,3 +1,5 @@
+import { normalizeMessageId } from '../utils/messageId.js';
+
 /** Minimal shape shared by live and catch-up reaction payloads from zca-js. */
 export interface ZcaReactionDataLike {
   msgId?: string | number;
@@ -9,12 +11,6 @@ export interface ZcaReactionDataLike {
       msgType?: number;
     }>;
   };
-}
-
-function normalizeMessageId(value: unknown): string | null {
-  if (value === null || value === undefined) return null;
-  const id = String(value).trim();
-  return id && id !== '0' ? id : null;
 }
 
 /**

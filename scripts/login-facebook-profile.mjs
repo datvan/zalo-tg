@@ -13,7 +13,7 @@ console.log(`[login-facebook-profile] Using profile dir: ${FB_PROFILE_DIR}`);
 const browser = await puppeteer.launch({
   headless: false,
   userDataDir: FB_PROFILE_DIR,
-  args: ['--no-sandbox', '--disable-setuid-sandbox'],
+  args: ['--no-sandbox', '--disable-setuid-sandbox', '--restore-last-session'],
 });
 const page = await browser.newPage();
 await page.setViewport({ width: 1280, height: 900 });

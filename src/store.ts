@@ -1,6 +1,7 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { readJson, writeJson } from './utils/atomicJson.js';
 import path from 'path';
 import { config } from './config.js';
+import { normalizeMessageId } from './utils/messageId.js';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -23,18 +24,11 @@ interface StoreData {
 const filePath = path.resolve(config.dataDir, 'topics.json');
 
 function load(): StoreData {
-  if (!existsSync(filePath)) return { topics: {}, zaloIndex: {} };
-  try {
-    return JSON.parse(readFileSync(filePath, 'utf8')) as StoreData;
-  } catch {
-    return { topics: {}, zaloIndex: {} };
-  }
+  const data = readJson<StoreData>(filePath, () => ({ topics: {}, zaloIndex: {} }));
+  if (!data.topics || !data.zaloIndex) throw new Error(`Invalid topic store; original preserved: ${filePath}`);
+  return data;
 }
-
-function persist(data: StoreData): void {
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
-}
+function persist(data: StoreData): void { writeJson(filePath, data); }
 
 function zaloKey(zaloId: string, type: 0 | 1): string {
   return `${type}:${zaloId}`;
@@ -57,9 +51,19 @@ export const store = {
 
   /** Persist a new topic ↔ Zalo mapping. */
   set(entry: TopicEntry): void {
-    _data.topics[String(entry.topicId)] = entry;
-    _data.zaloIndex[zaloKey(entry.zaloId, entry.type)] = entry.topicId;
-    persist(_data);
+    const next = { topics: { ..._data.topics }, zaloIndex: { ..._data.zaloIndex } };
+    const previous = next.topics[String(entry.topicId)];
+    if (previous && next.zaloIndex[zaloKey(previous.zaloId, previous.type)] === entry.topicId) {
+      delete next.zaloIndex[zaloKey(previous.zaloId, previous.type)];
+    }
+    const key = zaloKey(entry.zaloId, entry.type);
+    const previousTopicId = next.zaloIndex[key];
+    const displaced = previousTopicId === undefined ? undefined : next.topics[String(previousTopicId)];
+    if (displaced && zaloKey(displaced.zaloId, displaced.type) === key) delete next.topics[String(previousTopicId)];
+    next.topics[String(entry.topicId)] = entry;
+    next.zaloIndex[key] = entry.topicId;
+    persist(next);
+    _data = next;
   },
 
   /** All entries (for diagnostics). */
@@ -109,24 +113,16 @@ export interface ZaloQuoteData {
 const MSG_CACHE_MAX = 5000;
 const msgMapPath = path.resolve(config.dataDir, 'message-map.json');
 
-function loadMsgMap(): Record<string, number> {
-  if (!existsSync(msgMapPath)) return {};
-  try { return JSON.parse(readFileSync(msgMapPath, 'utf8')) as Record<string, number>; }
-  catch { return {}; }
-}
-
-function persistMsgMap(): void {
-  mkdirSync(path.dirname(msgMapPath), { recursive: true });
-  const obj = Object.fromEntries(_zaloToTg.entries());
-  writeFileSync(msgMapPath, JSON.stringify(obj, null, 2), 'utf8');
-}
+function loadMsgMap(): Record<string, number> { return readJson(msgMapPath, () => ({})); }
+function persistMsgMap(): void { writeJson(msgMapPath, Object.fromEntries(_zaloToTg.entries())); }
 
 /** zaloMsgId → Telegram message_id (used to find TG reply target) */
-const _zaloToTg = new Map<string, number>(Object.entries(loadMsgMap()));
+const _zaloToTg = new Map<string, number>(Object.entries(loadMsgMap()).flatMap(([id, tgId]) => {
+  const normalized = normalizeMessageId(id);
+  return normalized ? [[normalized, tgId] as const] : [];
+}));
 /** Telegram message_id → Zalo quote data (used when TG user replies) */
 const _tgToQuote = new Map<number, ZaloQuoteData>();
-/** Insertion-order keys for eviction */
-const _msgKeyOrder: string[] = [..._zaloToTg.keys()];
 
 export const msgStore = {
   /**
@@ -136,26 +132,29 @@ export const msgStore = {
    * @param quote        Data needed to quote this message in future sends.
    */
   save(tgMsgId: number, zaloMsgIds: string[], quote: ZaloQuoteData): void {
-    while (_msgKeyOrder.length + zaloMsgIds.length > MSG_CACHE_MAX) {
-      const old = _msgKeyOrder.shift();
-      if (!old) break;
-      const oldTg = _zaloToTg.get(old);
-      _zaloToTg.delete(old);
-      if (oldTg !== undefined) _tgToQuote.delete(oldTg);
-    }
-    let changed = false;
-    for (const id of zaloMsgIds) {
+    const ids = [...new Set(zaloMsgIds.map(normalizeMessageId).filter((id): id is string => id !== null))];
+    if (!ids.length) return;
+    const affected = new Set<number>();
+    for (const id of ids) {
+      const previous = _zaloToTg.get(id);
+      if (previous !== undefined) affected.add(previous);
       _zaloToTg.set(id, tgMsgId);
-      _msgKeyOrder.push(id);
-      changed = true;
     }
+    while (_zaloToTg.size > MSG_CACHE_MAX) {
+      const oldest = _zaloToTg.keys().next().value!;
+      affected.add(_zaloToTg.get(oldest)!);
+      _zaloToTg.delete(oldest);
+    }
+    const referenced = new Set(_zaloToTg.values());
+    for (const id of affected) if (!referenced.has(id)) _tgToQuote.delete(id);
     _tgToQuote.set(tgMsgId, quote);
-    if (changed) persistMsgMap();
+    persistMsgMap();
   },
 
   /** Get the Telegram message_id for a given Zalo message ID. */
   getTgMsgId(zaloMsgId: string): number | undefined {
-    return _zaloToTg.get(zaloMsgId);
+    const id = normalizeMessageId(zaloMsgId);
+    return id === null ? undefined : _zaloToTg.get(id);
   },
 
   /** Get the Zalo quote data for a given Telegram message_id (for TG→Zalo replies). */
@@ -176,18 +175,20 @@ const _uidToName     = new Map<string, string>();
 const _normToUid     = new Map<string, string>();
 
 function _normName(name: string): string {
-  return name.toLowerCase().trim().replace(/\s+/g, ' ');
+  return name.toLowerCase().normalize('NFD').replace(/\p{Mn}/gu, '').replace(/đ/g, 'd').trim().replace(/\s+/g, ' ');
 }
 
 export const userCache = {
   /** Record a Zalo user seen in a received message. */
   save(uid: string, displayName: string): void {
-    if (_uidToName.size >= USER_CACHE_MAX) {
+    const previous = _uidToName.get(uid);
+    if (previous && _normToUid.get(_normName(previous)) === uid) _normToUid.delete(_normName(previous));
+    if (!_uidToName.has(uid) && _uidToName.size >= USER_CACHE_MAX) {
       const firstUid = _uidToName.keys().next().value;
       if (firstUid) {
         const oldName = _uidToName.get(firstUid);
         _uidToName.delete(firstUid);
-        if (oldName) _normToUid.delete(_normName(oldName));
+        if (oldName && _normToUid.get(_normName(oldName)) === firstUid) _normToUid.delete(_normName(oldName));
       }
     }
     _uidToName.set(uid, displayName);
@@ -226,14 +227,16 @@ export const friendsCache = {
 
   /** Search by substring (case/diacritic-insensitive). Returns up to `limit` results. */
   search(query: string, limit = 10): ZaloFriend[] {
-    const q = query.toLowerCase().normalize('NFD').replace(/\p{Mn}/gu, '');
+    const q = _normName(query);
     return _friends
       .filter(f => {
-        const n = f.displayName.toLowerCase().normalize('NFD').replace(/\p{Mn}/gu, '');
+        const n = _normName(f.displayName);
         return n.includes(q);
       })
       .slice(0, limit);
   },
+
+  get(userId: string): ZaloFriend | undefined { return _friends.find(friend => friend.userId === userId); },
 
   /** True if the cache is still fresh. */
   isFresh(): boolean {
@@ -249,41 +252,46 @@ export interface SentMsgInfo {
   zaloId: string;
   threadType: 0 | 1;
 }
-function firstMsgId(info: SentMsgInfo): string | number | undefined { return info.msgId ?? info.msgIds?.[0]; }
+function sentIds(info: SentMsgInfo): string[] {
+  return [...new Set([info.msgId, ...(info.msgIds ?? [])].map(normalizeMessageId).filter((id): id is string => id !== null))];
+}
 
 const SENT_MAX = 5000;
 const sentMapPath = path.resolve(config.dataDir, 'sent-message-map.json');
 
 type SentStoreDisk = Record<string, SentMsgInfo>;
 
-function loadSentMap(): SentStoreDisk {
-  if (!existsSync(sentMapPath)) return {};
-  try { return JSON.parse(readFileSync(sentMapPath, 'utf8')) as SentStoreDisk; }
-  catch { return {}; }
-}
-
-function persistSentMap(): void {
-  mkdirSync(path.dirname(sentMapPath), { recursive: true });
-  const obj = Object.fromEntries([..._sentMap.entries()].map(([k, v]) => [String(k), v]));
-  writeFileSync(sentMapPath, JSON.stringify(obj, null, 2), 'utf8');
-}
+function loadSentMap(): SentStoreDisk { return readJson(sentMapPath, () => ({})); }
+function persistSentMap(): void { writeJson(sentMapPath, Object.fromEntries([..._sentMap.entries()].map(([k, v]) => [String(k), v]))); }
 interface PendingSelfMessage { key: string; at: number }
 function pendingSelfKey(zaloId: string, threadType: 0 | 1, text: string): string { return `${threadType}:${zaloId}:${text.replace(/\s+/g, ' ').trim()}`; }
 const _sentInitial = loadSentMap();
 const _sentMap = new Map<number, SentMsgInfo>(Object.entries(_sentInitial).map(([k, v]) => [Number(k), v]));
 const _sentByZaloId = new Map<string, number>();
-for (const [tgId, info] of _sentMap) { const id = firstMsgId(info); if (id !== undefined) _sentByZaloId.set(String(id), tgId); }
-const _sentOrder: number[] = [..._sentMap.keys()];
+while (_sentMap.size > SENT_MAX) _sentMap.delete(_sentMap.keys().next().value!);
+for (const [tgId, info] of _sentMap) for (const id of sentIds(info)) _sentByZaloId.set(id, tgId);
+function removeSent(tgId: number): void {
+  const previous = _sentMap.get(tgId);
+  if (previous) for (const id of sentIds(previous)) if (_sentByZaloId.get(id) === tgId) _sentByZaloId.delete(id);
+  _sentMap.delete(tgId);
+}
 const _pendingSelfMessages: PendingSelfMessage[] = [];
-const _sending = new Set<string>();
+const _sending = new Map<string, number>();
 export const sentMsgStore = {
-  save(tgMsgId: number, info: SentMsgInfo): void { _sentMap.set(tgMsgId, info); _sentOrder.push(tgMsgId); for (const id of info.msgIds ?? [info.msgId]) if (id !== undefined) _sentByZaloId.set(String(id), tgMsgId); persistSentMap(); },
+  save(tgMsgId: number, info: SentMsgInfo): void {
+    removeSent(tgMsgId);
+    _sentMap.set(tgMsgId, info);
+    for (const id of sentIds(info)) _sentByZaloId.set(id, tgMsgId);
+    while (_sentMap.size > SENT_MAX) removeSent(_sentMap.keys().next().value!);
+    persistSentMap();
+  },
   get(tgMsgId: number): SentMsgInfo | undefined { return _sentMap.get(tgMsgId); },
   getByZaloMsgId(zaloMsgId: string): number | undefined { return _sentByZaloId.get(zaloMsgId); },
   markPendingSelf(zaloId: string, threadType: 0 | 1, text: string): void { _pendingSelfMessages.push({ key: pendingSelfKey(zaloId, threadType, text), at: Date.now() }); },
-  consumePendingSelf(zaloId: string, threadType: 0 | 1, text: string): boolean { const key = pendingSelfKey(zaloId, threadType, text); const i = _pendingSelfMessages.findIndex(e => e.key === key); if (i < 0) return false; _pendingSelfMessages.splice(i, 1); return true; },
-  markSending(zaloId: string): void { _sending.add(zaloId); },
-  unmarkSending(zaloId: string): void { _sending.delete(zaloId); },
+  consumePendingSelf(zaloId: string, threadType: 0 | 1, text: string): boolean { while (_pendingSelfMessages.length && Date.now() - _pendingSelfMessages[0]!.at > 30 * 60_000) _pendingSelfMessages.shift(); const key = pendingSelfKey(zaloId, threadType, text); const i = _pendingSelfMessages.findIndex(e => e.key === key); if (i < 0) return false; _pendingSelfMessages.splice(i, 1); return true; },
+  markSending(zaloId: string): void { _sending.set(zaloId, (_sending.get(zaloId) ?? 0) + 1); },
+  unmarkSending(zaloId: string): void { const remaining = (_sending.get(zaloId) ?? 0) - 1; if (remaining <= 0) _sending.delete(zaloId); else _sending.set(zaloId, remaining); },
+  isSendingTo(zaloId: string): boolean { return _sending.has(zaloId); },
 };
 
 // ── TG media group buffer (TG→Zalo album sync) ────────────────────────────────
@@ -292,6 +300,7 @@ export interface MediaGroupItem {
   fileId:    string;
   fname:     string;
   fileSize?: number;
+  isVideo?:  boolean;
   caption?:  string;
   captionMentions?: Array<{ pos: number; uid: string; len: number }>;
 }
@@ -341,12 +350,12 @@ export const mediaGroupStore = {
 
 interface ZaloAlbumBuffer {
   timer:      ReturnType<typeof setTimeout>;
-  urls:       string[];
+  items:      Array<{ url: string; fallbackUrls: string[]; msgIds: string[]; quote?: ZaloQuoteData }>;
   senderName: string;
   topicId:    number;
   tgBase:     { message_thread_id: number; reply_parameters?: { message_id: number; allow_sending_without_reply: boolean } };
-  zaloMsgIds: string[];
   zaloQuote:  ZaloQuoteData | undefined;
+  caption?: string;
 }
 
 const _zaloAlbumBuffers = new Map<string, ZaloAlbumBuffer>(); // key = `${threadId}:${uidFrom}`
@@ -355,31 +364,28 @@ export const zaloAlbumStore = {
   add(
     key: string,
     url: string,
-    msgId: string,
-    meta: Omit<ZaloAlbumBuffer, 'timer' | 'urls' | 'zaloMsgIds'>,
+    msgIds: string[],
+    meta: Omit<ZaloAlbumBuffer, 'timer' | 'items'>,
     onFlush: (buf: Omit<ZaloAlbumBuffer, 'timer'>) => void,
+    fallbackUrls: string[] = [],
   ): void {
+    msgIds = [...new Set(msgIds.map(normalizeMessageId).filter((id): id is string => id !== null))];
     const existing = _zaloAlbumBuffers.get(key);
-    if (existing) {
-      clearTimeout(existing.timer);
-      existing.urls.push(url);
-      existing.zaloMsgIds.push(msgId);
-      existing.timer = setTimeout(() => {
-        _zaloAlbumBuffers.delete(key);
-        Promise.resolve(onFlush({ urls: existing.urls, zaloMsgIds: existing.zaloMsgIds, ...meta })).catch(err => console.error('[Store] Album flush error:', err));
-      }, 600);
+    const buf = existing ?? { ...meta, items: [], timer: undefined! } as ZaloAlbumBuffer;
+    if (existing) clearTimeout(existing.timer);
+    const urls = new Set([url, ...fallbackUrls].filter(Boolean));
+    const item = buf.items.find(item => [item.url, ...item.fallbackUrls].some(u => urls.has(u)) || item.msgIds.some(id => msgIds.includes(id)));
+    if (item) {
+      item.msgIds = [...new Set([...item.msgIds, ...msgIds])];
+      item.fallbackUrls = [...new Set([...item.fallbackUrls, ...urls])].filter(u => u !== item.url);
     } else {
-      const buf: ZaloAlbumBuffer = {
-        ...meta,
-        urls: [url],
-        zaloMsgIds: [msgId],
-        timer: setTimeout(() => {
-          _zaloAlbumBuffers.delete(key);
-          Promise.resolve(onFlush({ urls: buf.urls, zaloMsgIds: buf.zaloMsgIds, ...meta })).catch(err => console.error('[Store] Album flush error:', err));
-        }, 600),
-      };
-      _zaloAlbumBuffers.set(key, buf);
+      buf.items.push({ url, fallbackUrls: [...urls].filter(u => u !== url), msgIds: [...new Set(msgIds)], quote: meta.zaloQuote });
     }
+    buf.timer = setTimeout(() => {
+      _zaloAlbumBuffers.delete(key);
+      Promise.resolve().then(() => onFlush(buf)).catch(err => console.error('[Store] Album flush error:', err));
+    }, 600);
+    _zaloAlbumBuffers.set(key, buf);
   },
 };
 
@@ -405,6 +411,11 @@ const _pollByUUID   = new Map<string, PollEntry>();       // tgPollUUID → entr
 
 export const pollStore = {
   save(entry: PollEntry): void {
+    const previous = _pollByZaloId.get(entry.pollId);
+    if (previous) {
+      if (_pollByTgId.get(previous.tgPollMsgId) === previous) _pollByTgId.delete(previous.tgPollMsgId);
+      if (_pollByUUID.get(previous.tgPollUUID) === previous) _pollByUUID.delete(previous.tgPollUUID);
+    }
     _pollByZaloId.set(entry.pollId, entry);
     _pollByTgId.set(entry.tgPollMsgId, entry);
     _pollByUUID.set(entry.tgPollUUID, entry);

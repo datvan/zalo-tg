@@ -1,4 +1,5 @@
 import { ThreadType } from 'zca-js';
+import { assertJobActive } from './jobContext.js';
 
 const CUSTOM_METHOD = '__zaloTgSendVideoWithClientId';
 
@@ -19,6 +20,7 @@ export async function sendZaloVideoWithClientId(
   type: ThreadType,
   clientId: string,
 ): Promise<unknown> {
+  assertJobActive();
   if (typeof api[CUSTOM_METHOD] !== 'function') {
     api.custom(CUSTOM_METHOD, async ({ ctx, utils, props }: any) => {
       const serviceURL = {
@@ -77,6 +79,7 @@ export async function sendZaloVideoWithClientId(
           };
       const encryptedParams = utils.encodeAES(JSON.stringify(params));
       if (!encryptedParams) throw new Error('Failed to encrypt params');
+      assertJobActive();
       const response = await utils.request(serviceURL[type], {
         method: 'POST',
         body: new URLSearchParams({ params: encryptedParams }),
@@ -87,6 +90,7 @@ export async function sendZaloVideoWithClientId(
   try {
     return await api[CUSTOM_METHOD]({ options, threadId, type, clientId });
   } catch (err) {
+    assertJobActive();
     if ((err as { code?: number })?.code === 114 && typeof api.sendVideo === 'function') {
       console.warn('[SocialVideo] Fixed clientId sendVideo rejected with code 114; falling back to SDK sendVideo');
       return api.sendVideo(options, threadId, type);

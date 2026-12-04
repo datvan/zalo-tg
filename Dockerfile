@@ -1,10 +1,10 @@
 # Stage 0: Base image with essential system tools
-FROM node:20-alpine AS base
+FROM node:22-alpine AS base
 # Install ffmpeg for voice note conversion (OGG to M4A)
 RUN apk add --no-cache ffmpeg
 
 # Stage 1: Install all dependencies (including devDeps for building)
-FROM node:20-alpine AS deps
+FROM node:22-alpine AS deps
 WORKDIR /app
 # Copy package files to leverage Docker layer caching
 COPY package*.json ./
@@ -12,7 +12,7 @@ COPY package*.json ./
 RUN npm ci --no-audit --no-fund
 
 # Stage 2: Build the source code
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 WORKDIR /app
 # Copy node_modules from the deps stage to build the TS project
 COPY --from=deps /app/node_modules ./node_modules
@@ -29,7 +29,7 @@ RUN go build -o /out/zalo-tg-tui ./cmd/zalo-tg-tui \
     && GOBIN=/out go install github.com/charmbracelet/glow@v1.5.1
 
 # Stage 4: Install only production dependencies
-FROM node:20-alpine AS prod-deps
+FROM node:22-alpine AS prod-deps
 WORKDIR /app
 COPY package*.json ./
 # Install only production dependencies to minimize final image size

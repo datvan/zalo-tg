@@ -31,10 +31,14 @@ assert.equal(existsSync(session.FB_NETSCAPE_COOKIES_PATH), false);
 
 const alive = await session.checkFacebookSessionAlive();
 assert.equal(alive.alive, false);
-assert.match(alive.reason ?? '', /login form/);
+assert.match(alive.reason ?? '', /logged-out/);
 
 const browser = await session.getFacebookBrowser();
+await browser.setCookie({ name: 'session_fixture', value: 'fixture', domain: 'example.test', path: '/' });
 await browser.close();
+const reopened = await session.getFacebookBrowser();
+assert.ok((await reopened.cookies()).some(c => c.name === 'session_fixture'), 'Session cookies must survive browser restart');
+await reopened.close();
 rmSync(profileDir, { recursive: true, force: true });
 
 console.log('facebook browser session guard ok');

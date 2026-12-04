@@ -1,0 +1,41 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const dir = mkdtempSync(path.join(os.tmpdir(), 'tiktok-session-test-'));
+process.env.DATA_DIR = dir;
+process.env.TIKTOK_COOKIES_PATH = path.join(dir, 'cookies.txt');
+try {
+  const session = await import('../dist/utils/tiktokBrowserSession.js');
+  process.env.TIKTOK_CHROME_PATH = path.join(dir, 'chrome');
+  writeFileSync(process.env.TIKTOK_CHROME_PATH, '');
+  const options = session.tikTokLaunchOptions(true);
+  assert.equal(options.executablePath, process.env.TIKTOK_CHROME_PATH);
+  assert.equal(options.headless, true);
+  assert.deepEqual(options.ignoreDefaultArgs, ['--enable-automation']);
+  assert.ok(options.args.includes('--disable-blink-features=AutomationControlled'));
+  assert.equal(options.args.includes('--no-sandbox'), process.platform !== 'win32');
+  assert.equal(options.args.includes('--disable-setuid-sandbox'), process.platform !== 'win32');
+  assert.equal(session.tikTokLaunchOptions(false).headless, false);
+  assert.equal(session.TIKTOK_PROFILE_DIR, path.join(dir, 'tiktok-login-manual'));
+  const cookie = { name: 'sessionid', value: 'fixture', domain: '.tiktok.com', path: '/', secure: true, httpOnly: true, session: false, expires: Date.now() / 1000 + 3600 };
+  let cookies = [cookie];
+  const browser = { cookies: async () => cookies };
+  let result = await session.checkTikTokSession(browser);
+  assert.equal(result.status, 'authenticated');
+  assert.equal(session.exportTikTokCookies(result.cookies), true);
+  assert.match(readFileSync(process.env.TIKTOK_COOKIES_PATH, 'utf8'), /#HttpOnly_\.tiktok\.com\tTRUE/);
+  writeFileSync(process.env.TIKTOK_COOKIES_PATH, 'keep');
+  cookies = [{ ...cookie, expires: 1 }];
+  result = await session.checkTikTokSession(browser);
+  assert.equal(result.status, 'logged-out');
+  assert.equal(session.exportTikTokCookies(result.cookies), false);
+  assert.equal(readFileSync(process.env.TIKTOK_COOKIES_PATH, 'utf8'), 'keep');
+  cookies = [];
+  assert.equal((await session.checkTikTokSession(browser)).status, 'logged-out');
+  cookies = [{ ...cookie, session: true, expires: -1 }];
+  assert.equal((await session.checkTikTokSession(browser)).status, 'authenticated');
+  await assert.rejects(session.checkTikTokSession({ cookies: async () => { throw new Error('profile unavailable'); } }), /profile unavailable/);
+  console.log('TikTok session and cookie guard checks ok');
+} finally { rmSync(dir, { recursive: true, force: true }); }

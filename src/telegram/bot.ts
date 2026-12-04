@@ -2,6 +2,7 @@ import { Telegraf } from 'telegraf';
 import https from 'https';
 import http from 'http';
 import { config } from '../config.js';
+import { markHealth } from '../health.js';
 
 // Force IPv4 to avoid ETIMEDOUT on systems where IPv6 is blocked/unreachable
 const agent = new https.Agent({ family: 4 });
@@ -40,6 +41,14 @@ export const tgBot = new Telegraf(config.telegram.token, {
       }
     : { agent },
 });
+
+// Telegraf polls through callApi, including successful empty long polls.
+const callApi = tgBot.telegram.callApi.bind(tgBot.telegram);
+tgBot.telegram.callApi = async (method, payload, options) => {
+  const result = await callApi(method, payload, options);
+  if (method === 'getUpdates') markHealth({ lastTelegramPollAt: new Date().toISOString() });
+  return result;
+};
 
 // Keep polling alive when one update handler fails. Without an explicit catch,
 // Telegraf can reject launch() and leave the process half-alive: Zalo→Telegram

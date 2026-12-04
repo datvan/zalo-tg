@@ -1,3 +1,4 @@
+process.env.DATA_DIR ||= (await import('node:fs')).mkdtempSync((await import('node:path')).join((await import('node:os')).tmpdir(), 'social-regression-'));
 import assert from 'assert/strict';
 import os from 'os';
 import path from 'path';
@@ -7,15 +8,56 @@ const socialVideo = await import('../dist/utils/socialVideo.js');
 const policy = await import('../dist/utils/socialVideoPolicy.js');
 const selfVideo = await import('../dist/utils/selfVideoCaption.js');
 const facebookFallback = await import('../dist/utils/facebookBrowserFallback.js');
+const postUrl = 'https://www.facebook.com/share/p/1SPsHyKb8t/';
+const postPage = 'https://www.facebook.com/example/posts/123456/';
+const postHtml = ids => `<script>${JSON.stringify({ post_id: '123456', attachments: ids.map(id => ({ __typename: 'Video', id })) })}</script>`;
+assert.equal(facebookFallback.facebookVideoResolution(postPage, postHtml([])).ambiguous, false);
+assert.equal(facebookFallback.facebookVideoResolution(postPage, postHtml(['11', '22'])).ambiguous, true);
+assert.equal(await facebookFallback.facebookMissingVideoReason(postUrl, false, async () => true, async () => 'No video found'), 'not-video');
+assert.equal(await facebookFallback.facebookMissingVideoReason(postUrl, false, async () => true, async () => 'ERROR: [facebook] 123: No video formats found!'), 'not-video');
+assert.equal(await facebookFallback.facebookMissingVideoReason(postUrl, false, async () => true, async () => ''), undefined);
+assert.equal(await facebookFallback.facebookMissingVideoReason(postUrl, true, async () => true, async () => 'No video formats found'), undefined);
+assert.equal(await facebookFallback.facebookMissingVideoReason(postUrl, false, async () => false, async () => 'No video formats found'), undefined);
+assert.equal(await facebookFallback.facebookMissingVideoReason('https://www.facebook.com/reel/123456', false, async () => true, async () => 'No video formats found'), undefined);
+assert.equal(await facebookFallback.facebookMissingVideoReason(postUrl, true, async () => true, async () => 'No video found'), undefined);
+assert.equal(await facebookFallback.facebookMissingVideoReason(postUrl, false, async () => false, async () => 'No video found'), undefined);
+assert.equal(await facebookFallback.facebookMissingVideoReason(postUrl, false, async () => true, async () => 'network error'), undefined);
+assert.equal(await facebookFallback.facebookMissingVideoReason('https://www.facebook.com/reel/123456', false, async () => true, async () => 'No video found'), undefined);
+const fbLogs = [];
+const originalWarn = console.warn;
+console.warn = message => fbLogs.push(message);
+try {
+  await facebookFallback.facebookMissingVideoReason(postUrl, false, async () => { throw new Error('session failed'); }, async () => '');
+  assert.match(fbLogs.pop(), /ambiguous=false pathMatch=true authenticated=error: session failed probe=/);
+  await facebookFallback.facebookMissingVideoReason(postUrl, false, async () => true, async () => 'No video found');
+  assert.match(fbLogs.pop(), /authenticated=true probe=No video found/);
+  await facebookFallback.facebookMissingVideoReason(postUrl, true, async () => { throw new Error('must not run'); }, async () => '');
+  assert.match(fbLogs.pop(), /ambiguous=true pathMatch=true authenticated=not checked probe=/);
+  await facebookFallback.facebookMissingVideoReason(postUrl, false, async () => true, async () => { throw new Error('probe failed'); });
+  assert.match(fbLogs.pop(), /authenticated=true probe=error: probe failed/);
+  await facebookFallback.facebookMissingVideoReason(postUrl, false, async () => true, async () => 'Cookie: secret-value\nNo video found');
+  assert.doesNotMatch(fbLogs.pop(), /secret-value/);
+} finally { console.warn = originalWarn; }
 const threadsFallback = await import('../dist/utils/threadsBrowserFallback.js');
 const store = await import('../dist/store.js');
 const telegramHandlerSource = readFileSync(new URL('../src/telegram/handler.ts', import.meta.url), 'utf8');
 const zaloHandlerSource = readFileSync(new URL('../src/zalo/handler.ts', import.meta.url), 'utf8');
-assert.match(zaloHandlerSource, /prepareTelegramVideoPaths/);
-assert.match(zaloHandlerSource, /sendVideo/);
-assert.match(telegramHandlerSource, /prepareZaloVideoPaths/);
-assert.match(telegramHandlerSource, /prepareTelegramVideoPaths/);
-assert.match(telegramHandlerSource, /TG->TG.*Sent part/);
+await import('dotenv/config');
+const configEnv = ['TG_TOKEN', 'TG_GROUP_ID', 'SOCIAL_VIDEO_DEDUP_ENABLED'].map(key => [key, process.env[key]]);
+process.env.TG_TOKEN = 'unit-test-token';
+process.env.TG_GROUP_ID = '-1001234567890';
+delete process.env.SOCIAL_VIDEO_DEDUP_ENABLED;
+const defaultConfig = await import('../dist/config.js?social-video-dedup-default');
+assert.equal(defaultConfig.config.socialVideo.deduplicateLinks, true);
+process.env.SOCIAL_VIDEO_DEDUP_ENABLED = 'false';
+const disabledConfig = await import('../dist/config.js?social-video-dedup-disabled');
+assert.equal(disabledConfig.config.socialVideo.deduplicateLinks, false);
+for (const [key, value] of configEnv) {
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
+}
+assert.match(zaloHandlerSource, /runDurableSocialVideoJob/);
+assert.match(telegramHandlerSource, /runDurableSocialVideoJob/);
 const youtubeUrl = 'https://www.youtube.com/shorts/FA403sF_D30';
 assert.deepEqual(socialVideo.extractSocialVideoUrls(youtubeUrl), [youtubeUrl]);
 assert.equal(socialVideo.canonicalSocialVideoKey(youtubeUrl), 'youtube:FA403sF_D30');
@@ -37,6 +79,33 @@ assert.equal(threadsFallback.selectThreadsTargetVideo([
   { src: 'below', top: 1800, left: 0, width: 240, height: 430, viewportHeight: 844 },
 ]), undefined);
 
+const puppeteer = (await import('puppeteer')).default;
+const originalLaunch = puppeteer.launch;
+const originalFetch = globalThis.fetch;
+const threadsOutput = path.join(process.env.DATA_DIR, 'threads-session-fixture.mp4');
+let threadsBrowserClosed = false;
+puppeteer.launch = async options => {
+  assert.equal(options.userDataDir, (await import('../dist/utils/paths.js')).dataPath('threads-profile'));
+  assert.ok(options.args.includes('--restore-last-session'));
+  return {
+    newPage: async () => ({
+      setUserAgent: async () => {}, setViewport: async () => {}, on() {}, goto: async () => {},
+      evaluate: async () => [{ src: 'https://fixture.invalid/target.mp4', top: 20, left: 0, width: 240, height: 430, viewportHeight: 844 }],
+    }),
+    close: async () => { threadsBrowserClosed = true; },
+  };
+};
+globalThis.fetch = async () => new Response('target-video');
+try {
+  await threadsFallback.downloadThreadsViaBrowser(threadsUrl, threadsOutput);
+  assert.equal(readFileSync(threadsOutput, 'utf8'), 'target-video');
+  assert.equal(threadsBrowserClosed, true);
+} finally {
+  puppeteer.launch = originalLaunch;
+  globalThis.fetch = originalFetch;
+  rmSync(threadsOutput, { force: true });
+}
+
 const caption = socialVideo.formatSocialVideoCaption({
   platform: 'Facebook Reels',
   title: 'Example video',
@@ -49,9 +118,21 @@ assert.match(caption, /Example video/);
 assert.match(caption, /0:16/);
 assert.match(caption, /1\.32MB/);
 assert.match(caption, /Ruben Roach/);
+const longCaption = socialVideo.formatSocialVideoCaption({ platform: 'Facebook', title: 'x'.repeat(2000), sourceUrl: fbUrl });
+assert.ok(longCaption.length <= 1000);
+assert.ok(longCaption.includes(fbUrl), 'Long titles must not truncate the source link out of the video caption');
 
-assert.equal(policy.canAutoRepostSocialVideoTopic(35), true);
-assert.equal(policy.canAutoRepostSocialVideoTopic(36), true);
+const previousRepostGroupIds = process.env.ZALO_SOCIAL_VIDEO_REPOST_GROUP_IDS;
+process.env.ZALO_SOCIAL_VIDEO_REPOST_GROUP_IDS = '';
+assert.deepEqual(policy.allowedSocialVideoGroupIds(), []);
+assert.equal(policy.canAutoRepostSocialVideoGroup('7749954430135299633', 1), false);
+process.env.ZALO_SOCIAL_VIDEO_REPOST_GROUP_IDS = '7749954430135299633';
+assert.deepEqual(policy.allowedSocialVideoGroupIds(), ['7749954430135299633']);
+assert.equal(policy.canAutoRepostSocialVideoGroup('7749954430135299633', 1), true);
+assert.equal(policy.canAutoRepostSocialVideoGroup('143748763434415938', 1), false);
+assert.equal(policy.canAutoRepostSocialVideoGroup('7749954430135299633', 0), false);
+if (previousRepostGroupIds === undefined) delete process.env.ZALO_SOCIAL_VIDEO_REPOST_GROUP_IDS;
+else process.env.ZALO_SOCIAL_VIDEO_REPOST_GROUP_IDS = previousRepostGroupIds;
 assert.equal(facebookFallback.facebookUnavailablePageReason({
   title: 'Facebook',
   bodyHint: "This page isn't available at the moment",

@@ -1,3 +1,4 @@
+import { serializeTerminalEnvelope } from './terminalContract.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
@@ -194,7 +195,7 @@ function sendCharmTui(payload: Record<string, unknown>): boolean {
     return false;
   }
   try {
-    charmTuiStream.write(`${JSON.stringify(payload)}\n`);
+    charmTuiStream.write(serializeTerminalEnvelope(payload));
     return true;
   } catch {
     charmTuiActive = false;

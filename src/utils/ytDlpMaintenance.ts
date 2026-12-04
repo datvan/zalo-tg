@@ -1,5 +1,6 @@
-import { existsSync } from 'fs';
-import { spawn } from 'child_process';
+import { existsSync, statSync } from 'fs';
+import { spawn, runWithJobSignal } from './jobContext.js';
+import { positiveEnv } from './paths.js';
 import path from 'path';
 import { markHealth } from '../health.js';
 
@@ -13,11 +14,19 @@ import { markHealth } from '../health.js';
  * `pip install --upgrade yt-dlp` instead of a cookie export.
  */
 
-const DEFAULT_YTDLP_BIN = 'C:\\Users\\Admin\\AppData\\Roaming\\Python\\Python311\\Scripts\\yt-dlp.exe';
-
 export function ytDlpBinPath(): string {
   const envBin = process.env.YTDLP_BIN?.trim();
-  return envBin || (existsSync(DEFAULT_YTDLP_BIN) ? DEFAULT_YTDLP_BIN : 'yt-dlp');
+  const isFile = (file: string) => existsSync(file) && statSync(file).isFile();
+  // Keep command-name overrides, but recover when a Python reinstall removed an absolute path.
+  if (envBin && (!/[\\/]/.test(envBin) || isFile(envBin))) return envBin;
+  const name = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
+  const candidates = (process.env.PATH || '').split(path.delimiter)
+    .filter(Boolean).map(dir => path.resolve(dir.replace(/^"|"$/g, ''), name));
+  if (process.platform === 'win32') {
+    if (process.env.APPDATA) candidates.push(path.join(process.env.APPDATA, 'Python', 'Python311', 'Scripts', name));
+    if (process.env.ProgramFiles) candidates.push(path.join(process.env.ProgramFiles, 'Python311', 'Scripts', name));
+  }
+  return candidates.find(isFile) || envBin || 'yt-dlp';
 }
 
 /** pip lives alongside yt-dlp.exe in the same Scripts directory when installed via `pip install
@@ -81,8 +90,14 @@ let lastAlertAt = 0;
  * then confirms extraction still works against the canary video. If extraction is broken even
  * after the upgrade attempt, alerts (rate limited) — this is the case that needs a human, since
  * it means YouTube broke something newer than the latest yt-dlp release supports yet. */
-export function startYtDlpWatchdog(onExtractionDead: (reason: string) => void): void {
-  const run = async () => {
+export function startYtDlpWatchdog(onExtractionDead: (reason: string) => void): () => void {
+  const controller = new AbortController();
+  let stopped = false;
+  let running = false;
+  const run = () => runWithJobSignal(controller.signal, async () => {
+    if (stopped || running) return;
+    running = true;
+    try {
     const upgrade = await upgradeYtDlp().catch(err => ({ ok: false as const, version: undefined, error: err instanceof Error ? err.message : String(err) }));
     if (!upgrade.ok) console.warn('[YtDlpWatchdog] upgrade failed:', upgrade.error);
     else if (upgrade.version) console.log(`[YtDlpWatchdog] yt-dlp version: ${upgrade.version}`);
@@ -105,7 +120,10 @@ export function startYtDlpWatchdog(onExtractionDead: (reason: string) => void): 
       lastAlertAt = now;
       onExtractionDead(result.reason ?? 'unknown');
     }
-  };
-  void run();
-  setInterval(run, Number(process.env.YTDLP_CHECK_INTERVAL_MS || DEFAULT_CHECK_INTERVAL_MS)).unref();
+    } finally { running = false; }
+  });
+  void run().catch(err => console.warn('[YtDlpWatchdog]', err));
+  const timer = setInterval(() => void run().catch(err => console.warn('[YtDlpWatchdog]', err)), positiveEnv('YTDLP_CHECK_INTERVAL_MS', DEFAULT_CHECK_INTERVAL_MS));
+  timer.unref();
+  return () => { stopped = true; clearInterval(timer); controller.abort(); };
 }

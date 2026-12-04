@@ -1,6 +1,8 @@
+import { jobFetch as fetch, bindPageToJob } from './jobContext.js';
 import { createWriteStream } from 'fs';
 import { Readable } from 'stream';
 import puppeteer from 'puppeteer';
+import { dataPath } from './paths.js';
 
 export interface ThreadsVideoCandidate {
   src: string;
@@ -41,10 +43,13 @@ async function downloadWithFetch(url: string, outPath: string): Promise<void> {
 export async function downloadThreadsViaBrowser(url: string, outPath: string): Promise<void> {
   const browser = await puppeteer.launch({
     headless: true,
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--autoplay-policy=no-user-gesture-required'],
+    userDataDir: dataPath('threads-profile'),
+    args: ['--no-sandbox', '--disable-setuid-sandbox', '--autoplay-policy=no-user-gesture-required', '--restore-last-session'],
   });
+  let detachJobSignal = () => {};
   try {
     const page = await browser.newPage();
+    detachJobSignal = bindPageToJob(page);
     await page.setUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1');
     await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
     const seen: Array<{ url: string; len: number; ct: string }> = [];
@@ -85,6 +90,7 @@ export async function downloadThreadsViaBrowser(url: string, outPath: string): P
     console.warn(`[SocialVideo] Threads browser fallback selected target viewport video; networkCandidates=${seen.length}`);
     await downloadWithFetch(candidate, outPath);
   } finally {
+    detachJobSignal();
     await browser.close().catch(() => undefined);
   }
 }

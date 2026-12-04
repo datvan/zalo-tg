@@ -1,6 +1,8 @@
+import { jobFetch as fetch, bindPageToJob } from './jobContext.js';
 ﻿import { createWriteStream } from 'fs';
 import { Readable } from 'stream';
 import puppeteer from 'puppeteer';
+import { classifyTikTokData, tikTokSkipDetail, SocialVideoSkip } from './socialVideoClassification.js';
 
 async function downloadWithFetch(url: string, outPath: string): Promise<void> {
   const res = await fetch(url, {
@@ -31,8 +33,11 @@ export async function downloadTikTokViaBrowser(url: string, outPath: string): Pr
     headless: true,
     args: ['--no-sandbox', '--disable-setuid-sandbox', '--autoplay-policy=no-user-gesture-required'],
   });
+  let detachJobSignal = () => {};
+  let page: Awaited<ReturnType<typeof browser.newPage>> | undefined;
   try {
-    const page = await browser.newPage();
+    page = await browser.newPage();
+    detachJobSignal = bindPageToJob(page);
     await page.setUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1');
     await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
     let candidate: string | undefined;
@@ -50,6 +55,9 @@ export async function downloadTikTokViaBrowser(url: string, outPath: string): Pr
     });
     const mobileUrl = url.replace('www.tiktok.com', 'm.tiktok.com');
     await page.goto(mobileUrl, { waitUntil: 'networkidle2', timeout: 60000 });
+    const data = await page.content();
+    const reason = classifyTikTokData(data);
+    if (reason) throw new SocialVideoSkip(reason, tikTokSkipDetail(data));
     for (let i = 0; i < 25 && !candidate; i++) {
       await page.evaluate(() => {
         const v = document.querySelector('video') as HTMLVideoElement | null;
@@ -64,6 +72,7 @@ export async function downloadTikTokViaBrowser(url: string, outPath: string): Pr
     console.warn(`[SocialVideo] TikTok browser fallback video URL found; candidates=${seen.length}`);
     await downloadWithFetch(candidate, outPath);
   } finally {
+    detachJobSignal();
     await browser.close().catch(() => undefined);
   }
 }
