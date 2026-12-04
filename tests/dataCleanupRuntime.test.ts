@@ -64,6 +64,34 @@ test('runtime sends safe summary to all configured admins and rechecks discovery
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+for (const warning of ['state', 'lock', 'interrupted'] as const) {
+  test(`scheduler ${warning} warning never repeats a previous result`, async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'cleanup-runtime-'));
+    try {
+      const data = path.join(root, 'data'); mkdirSync(data);
+      const statePath = path.join(data, 'cleanup-state.json');
+      const sent: string[] = [];
+      const service = createCleanupRuntime({ root, dataDir: data, adminUserIds: [11], enabled: true, forceDryRun: false,
+        queueBusy: () => false, discover: () => [], now: () => new Date('2026-12-06T00:00:00Z'),
+        send: async (_id, message) => { sent.push(message); } })!;
+      await service.tick();
+      assert.match(sent[0], /chạy thử.*Đã xóa/);
+      if (warning === 'state') writeFileSync(statePath, 'invalid secret');
+      if (warning === 'lock') writeFileSync(path.join(data, 'cleanup-service.lock'), 'invalid secret');
+      if (warning === 'interrupted') {
+        const state = JSON.parse(readFileSync(statePath, 'utf8'));
+        state.pendingSlot = '2026-12-06T00:00:00.000Z';
+        writeFileSync(statePath, JSON.stringify(state));
+      }
+      await service.tick();
+      assert.equal(sent.length, 2);
+      assert.match(sent[1], /Cảnh báo dọn dẹp/);
+      assert.match(sent[1], warning === 'interrupted' ? /gián đoạn.*chạy thử/ : /thủ công/);
+      assert.doesNotMatch(sent[1], /Đã xóa|giải phóng|\bMB\b|secret|cleanup-runtime|cleanup-service\.lock/);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
 test('discovery failure preserves cache and still cleans expired media and notifies', async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'cleanup-runtime-'));
   try {

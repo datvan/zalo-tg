@@ -81,9 +81,17 @@ export function createCleanupRuntime(options: {
       return result;
     },
     notify: async (summary: string) => {
+      const normal = summary.startsWith('Cleanup dry-run:') || summary.startsWith('Cleanup applied:');
+      const warning = summary.startsWith('Cleanup state invalid or unreadable;')
+        ? 'Cảnh báo dọn dẹp: trạng thái không hợp lệ hoặc không đọc được; đã dừng dọn dẹp. Cần khôi phục thủ công.'
+        : summary.startsWith('Cleanup lock owner cannot be confirmed active.')
+          ? 'Cảnh báo dọn dẹp: không xác nhận được chủ khóa còn hoạt động; đã chặn dọn dẹp. Cần kiểm tra và khôi phục thủ công.'
+          : /^Cleanup slot .+ interrupted and skipped;/.test(summary)
+            ? 'Cảnh báo dọn dẹp: lượt trước bị gián đoạn và đã bỏ qua; lần chạy theo lịch tiếp theo sẽ chạy thử.'
+            : 'Cảnh báo dọn dẹp: scheduler gặp sự cố; cần kiểm tra thủ công.';
       const cap = result && (result.plan.overLimit || result.skipped.some(s => s.reason === 'fresh plan over limit'));
-      const message = result
-        ? `Dọn dẹp ${dryRun ? 'chạy thử' : 'đã áp dụng'}: có thể xóa ${result.plan.candidates.length} mục, ${result.plan.totalFiles} tệp, ${(result.plan.totalBytes / 1024 ** 2).toFixed(2)} MB; chỉ báo cáo ${result.plan.reportOnly.length} mục, ${result.plan.reportOnlyFiles} tệp, ${(result.plan.reportOnlyBytes / 1024 ** 2).toFixed(2)} MB. Cache trình duyệt bỏ qua vì chưa có khóa độc quyền.${discoveryFailed ? ' Không kiểm tra đầy đủ tiến trình trình duyệt.' : ''} Đã xóa ${result.deleted.length} mục, ${result.deletedFiles ?? 0} tệp, giải phóng ${(result.freedBytes / 1024 ** 2).toFixed(2)} MB; bỏ qua ${result.skipped.length}, lỗi ${result.errors.length}, cảnh báo ${result.plan.warnings.length}; vượt giới hạn: ${cap ? 'có' : 'không'}.${summary.includes('State invalid') ? ' Trạng thái không hợp lệ.' : ''}`
+      const message = !normal ? warning : result
+        ? `Dọn dẹp ${dryRun ? 'chạy thử' : 'đã áp dụng'}: có thể xóa ${result.plan.candidates.length} mục, ${result.plan.totalFiles} tệp, ${(result.plan.totalBytes / 1024 ** 2).toFixed(2)} MB; chỉ báo cáo ${result.plan.reportOnly.length} mục, ${result.plan.reportOnlyFiles} tệp, ${(result.plan.reportOnlyBytes / 1024 ** 2).toFixed(2)} MB. Cache trình duyệt bỏ qua vì chưa có khóa độc quyền.${discoveryFailed ? ' Không kiểm tra đầy đủ tiến trình trình duyệt.' : ''} Đã xóa ${result.deleted.length} mục, ${result.deletedFiles ?? 0} tệp, giải phóng ${(result.freedBytes / 1024 ** 2).toFixed(2)} MB; bỏ qua ${result.skipped.length}, lỗi ${result.errors.length}, cảnh báo ${result.plan.warnings.length}; vượt giới hạn: ${cap ? 'có' : 'không'}.`
         : `Dọn dẹp ${dryRun ? 'chạy thử' : 'đã áp dụng'}: thực thi thất bại; lỗi 1.`;
       const deliveries = await Promise.allSettled(admins.map(admin => options.send(admin, message)));
       if (deliveries.some(delivery => delivery.status === 'rejected')) throw new Error('Cleanup notification failed');
