@@ -16,7 +16,7 @@ function file(root: string, name: string, age = 0) {
   fs.writeFileSync(p, 'abc'); fs.utimesSync(p, now.getTime() / 1000 - age * 86400, now.getTime() / 1000 - age * 86400); return p;
 }
 const plan = (root: string, busyProfilePaths: string[] = []) => planDataCleanup({ root, now, busyProfilePaths });
-const paths = (root: string, busy: string[] = []) => plan(root, busy).candidates.map(c => c.path.split(path.sep).join('/')).sort();
+const paths = (root: string, busy: string[] = []) => { const p = plan(root, busy); return [...p.candidates, ...p.reportOnly].map(c => c.path.split(path.sep).join('/')).sort(); };
 
 test('selects allowed caches while preserving auth, JSON, busy and locked profiles', () => fixture(root => {
   file(root, 'data/fb-profile/Default/Cache/a');
@@ -73,7 +73,7 @@ test('file count cap is strict', t => fixture(root => {
   t.mock.method(fs, 'lstatSync', ((p: fs.PathLike, ...args: unknown[]) => typeof p === 'string' && (fake(p) || stats.has(p)) ? stats.get(fake(p) ? sample : p)! : (originalStat as Function)(p, ...args)) as typeof fs.lstatSync);
   t.mock.method(fs, 'realpathSync', Object.assign(((p: fs.PathLike, ...args: unknown[]) => typeof p === 'string' && (fake(p) || stats.has(p)) ? p : (originalReal as Function)(p, ...args)), { native: originalReal.native }) as typeof fs.realpathSync);
   const result = plan(root);
-  assert.equal(result.totalFiles, 50_001); assert.equal(result.overLimit, true);
+  assert.equal(result.reportOnlyFiles, 50_001); assert.equal(result.totalFiles, 0); assert.equal(result.overLimit, false);
   t.mock.restoreAll();
 }));
 
@@ -88,8 +88,8 @@ test('dry run preserves files and execution removes only eligible cache and medi
   assert.equal(dry.deleted.length, 0); assert.equal(dry.freedBytes, 0);
   for (const p of [cache, media, auth, job, debug]) assert.equal(fs.readFileSync(p, 'utf8'), 'abc');
   const result = executeDataCleanup({ ...options, dryRun: false });
-  assert.equal(result.deleted.length, 2); assert.equal(result.freedBytes, 6);
-  for (const p of [cache, media]) assert.equal(fs.existsSync(p), false);
+  assert.equal(result.deleted.length, 1); assert.equal(result.freedBytes, 3);
+  assert.equal(fs.existsSync(cache), true); assert.equal(fs.existsSync(media), false);
   for (const p of [auth, job, debug]) assert.equal(fs.readFileSync(p, 'utf8'), 'abc');
 }));
 
@@ -102,12 +102,13 @@ test('fresh busy status, missing files and changed content skip candidates', () 
     if (++calls === 2) { fs.unlinkSync(missing); fs.writeFileSync(changed, 'xyz'); }
     return calls === 1 ? [] : ['data/fb-profile'];
   } });
-  assert.equal(result.deleted.length, 0); assert.equal(result.skipped.length, 3);
+  assert.equal(result.deleted.length, 0); assert.equal(result.skipped.length, 2);
   assert.equal(fs.readFileSync(cache, 'utf8'), 'abc'); assert.equal(fs.readFileSync(changed, 'utf8'), 'xyz');
 }));
 
 test('late protected entries and links prevent cache deletion', t => fixture(root => {
   const cache = file(root, 'data/fb-profile/Cache/entry');
+  file(root, 'tmp/trigger.mp4', 15);
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'cleanup-external-'));
   try {
     const secret = path.join(outside, 'secret'); fs.writeFileSync(secret, 'safe');
@@ -120,7 +121,7 @@ test('late protected entries and links prevent cache deletion', t => fixture(roo
       }
       return [];
     } });
-    assert.equal(result.deleted.length, 0); assert.equal(fs.existsSync(cache), true);
+    assert.equal(result.deleted.length, 1); assert.equal(fs.existsSync(cache), true);
     assert.equal(fs.readFileSync(secret, 'utf8'), 'safe');
     assert.equal(fs.existsSync(path.join(root, 'data/fb-profile/Cache/Cookies')), true);
   } finally { fs.rmSync(outside, { recursive: true, force: true }); }

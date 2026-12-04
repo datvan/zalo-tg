@@ -45,7 +45,7 @@ test('overlap shares in-flight promise; stop clears timer without cancelling wor
   let release!: (r: DataCleanupResult) => void;
   const s = createDataCleanupService({ ...h.options, execute: o => { h.calls.push(o); return new Promise(resolve => { release = resolve; }); } });
   const a = s.tick(), b = s.tick(); assert.equal(a, b); await Promise.resolve(); await Promise.resolve();
-  s.start(); s.start(); s.stop(); assert.equal(h.calls.length, 1); release(h.result); await a; assert.equal(h.state().lastCompletedSlot, '2026-11-28T21:00:00.000Z');
+  s.start(); s.start(); s.stop(); assert.equal(h.calls.length, 1); assert.equal(h.messages.length, 0); release(h.result); await a; assert.equal(h.state().lastCompletedSlot, '2026-11-28T21:00:00.000Z');
 }));
 
 test('notification failure is recorded and cannot repeat deletion', async () => fixture(async h => {
@@ -54,14 +54,43 @@ test('notification failure is recorded and cannot repeat deletion', async () => 
   assert.equal(h.calls.length, 3); assert.equal(h.calls[2].dryRun, false); assert.equal(h.report().notificationError, true); assert.ok(h.state().errors.includes('Notification failed'));
 }));
 
-test('invalid state and symlink state refuse unsafe execution', async t => fixture(async h => {
+test('invalid state notifies once per slot without executing or overwriting', async () => fixture(async h => {
   fs.mkdirSync(path.join(h.root, 'data')); const state = path.join(h.root, 'data/cleanup-state.json'); fs.writeFileSync(state, '{bad');
-  await h.service().tick(); assert.equal(h.calls.length, 1); assert.equal(h.calls[0].dryRun, true); assert.equal(fs.readFileSync(state, 'utf8'), '{bad');
-  fs.unlinkSync(state); const target = path.join(h.root, 'protected.json'); fs.writeFileSync(target, 'protected');
-  try { fs.symlinkSync(target, state, 'file'); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'EPERM') { t.skip('symlink privilege unavailable'); return; } throw e; }
-  const before = h.calls.length; await h.service().tick(); assert.equal(h.calls.length, before); assert.equal(fs.readFileSync(target, 'utf8'), 'protected');
+  const service = h.service(); await service.tick(); await service.tick();
+  assert.equal(h.calls.length, 0); assert.equal(h.messages.length, 1); assert.equal(fs.readFileSync(state, 'utf8'), '{bad');
 }));
 
+test('symlink state refuses unsafe execution', async t => fixture(async h => {
+  fs.mkdirSync(path.join(h.root, 'data')); const state = path.join(h.root, 'data/cleanup-state.json');
+  const target = path.join(h.root, 'protected.json'); fs.writeFileSync(target, 'protected');
+  try { fs.symlinkSync(target, state, 'file'); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'EPERM') { t.skip('symlink privilege unavailable'); return; } throw e; }
+  await h.service().tick(); assert.equal(h.calls.length, 0); assert.equal(fs.readFileSync(target, 'utf8'), 'protected');
+}));
+
+test('interrupted slot is skipped and next slot is dry', async () => fixture(async h => {
+  fs.mkdirSync(path.join(h.root, 'data')); fs.writeFileSync(path.join(h.root, 'data/cleanup-state.json'), JSON.stringify({ version: 1, dryRunCount: 5, lastCompletedSlot: null, lastSuccessfulRun: null, pendingSlot: '2026-11-28T21:00:00.000Z', errors: [] }));
+  const s = h.service(); await s.tick(); assert.equal(h.calls.length, 0); assert.equal(h.state().pendingSlot, null); assert.equal(h.state().dryRunCount, 5);
+  h.at('2026-12-05T21:00:00.000Z'); await s.tick(); assert.equal(h.calls.length, 1); assert.equal(h.calls[0].dryRun, true);
+}));
+
+test('independent services contend for one slot', async () => fixture(async h => {
+  let release!: (r: DataCleanupResult) => void; let started!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  const options = { ...h.options, execute: (o: DataCleanupExecuteOptions) => { h.calls.push(o); started(); return new Promise<DataCleanupResult>(resolve => { release = resolve; }); } };
+  const a = createDataCleanupService(options).tick(); await entered; await createDataCleanupService(options).tick();
+  assert.equal(h.calls.length, 1); assert.equal(h.messages.length, 0); release(h.result); await a;
+}));
+
+test('lock releases after executor throws', async () => fixture(async h => {
+  const s = createDataCleanupService({ ...h.options, execute: () => { throw Error('failed'); } }); await s.tick();
+  assert.equal(fs.existsSync(path.join(h.root, 'data/cleanup-service.lock')), false);
+  h.at('2026-12-05T21:00:00.000Z'); await h.service().tick(); assert.equal(h.calls.length, 1);
+}));
+
+test('corrupt lock blocks execution and warns once', async () => fixture(async h => {
+  fs.mkdirSync(path.join(h.root, 'data')); const lock = path.join(h.root, 'data/cleanup-service.lock'); fs.writeFileSync(lock, 'corrupt');
+  const s = h.service(); await s.tick(); await s.tick(); assert.equal(h.calls.length, 0); assert.equal(h.messages.length, 1); assert.equal(fs.readFileSync(lock, 'utf8'), 'corrupt');
+}));
 
 test('junction data directory is refused without touching outside files', async () => fixture(async h => {
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'cleanup-outside-'));

@@ -15,6 +15,10 @@ import { startYtDlpWatchdog } from './utils/ytDlpMaintenance.js';
 import { escapeHtml } from './utils/format.js';
 import type { ZaloAPI } from './zalo/types.js';
 import { createHistoryAuditService } from './utils/historyAuditService.js';
+import { createCleanupRuntime } from './utils/dataCleanupRuntime.js';
+import { PROJECT_ROOT } from './utils/paths.js';
+import { getTgQueueState } from './utils/tgQueue.js';
+import { listSocialVideoJobs } from './utils/durableSocialVideoQueue.js';
 
 const disposers: Array<() => void> = [startHealth(), startSocialVideoMonitor()];
 const wiredZaloApis = new WeakMap<object, ReturnType<typeof setupZaloHandler>>();
@@ -273,6 +277,22 @@ async function main(): Promise<void> {
   // Run boot side effects once; supervise the full launch promise below.
   const onTelegramLaunch = () => {
     console.log('[Boot] Telegram bot authenticated ✓');
+
+    const cleanup = createCleanupRuntime({
+      root: PROJECT_ROOT, dataDir: config.dataDir, adminUserIds: config.telegram.adminUserIds,
+      enabled: process.env.CLEANUP_ENABLED === '1', forceDryRun: process.env.CLEANUP_FORCE_DRY_RUN === '1',
+      queueBusy: () => {
+        const health = getHealth();
+        return stopping || health.queueRunning || health.queueLength > 0 || getTgQueueState().isBusy
+          || listSocialVideoJobs().some(job => job.status === 'pending' || job.status === 'running');
+      },
+      send: (admin, message) => tgBot.telegram.sendMessage(admin, message),
+    });
+    if (cleanup) {
+      disposers.push(() => cleanup.stop());
+      cleanup.start();
+      void cleanup.tick();
+    } else console.warn('[Cleanup] Scheduler disabled: no admin recipient or unsupported DATA_DIR');
 
     // ── Attempt Zalo login in background ────────────────────────────────────
     // If credentials.json exists → connects automatically and updates currentApi.

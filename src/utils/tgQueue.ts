@@ -25,6 +25,10 @@ const _queue: QueueItem[] = [];
 let   _active    = 0;
 let   _pauseUntil = 0; // epoch ms — global back-off on 429
 
+export function getTgQueueState() {
+  return { running: _active, queued: _queue.length, isBusy: _active > 0 || _queue.length > 0 };
+}
+
 function is429(err: unknown): number | null {
   if (
     err != null &&

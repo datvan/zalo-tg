@@ -13,7 +13,7 @@
     "tui:build": "go build -o bin/zalo-tg-tui ./cmd/zalo-tg-tui",
     "security:audit": "npm audit --omit=dev --audit-level=high",
     "test:historical": "node --import tsx --test tests/issue47.test.ts tests/media.test.ts tests/store.test.ts tests/sent-cache.test.ts",
-    "test:unit": "node --import tsx --test tests/config.test.ts tests/design-hardening.test.ts tests/format.test.ts tests/lifecycle.test.ts tests/privateFile.test.ts tests/reaction.test.ts tests/setupWizard.test.ts tests/tgQueue.test.ts tests/autoReply.test.ts tests/bridge-mapping.test.ts tests/social-video-reconnect.test.ts tests/issue47.test.ts tests/media.test.ts tests/store.test.ts tests/sent-cache.test.ts tests/history-audit.test.ts tests/history-audit-service.test.ts",
+    "test:unit": "node --import tsx --test tests/config.test.ts tests/design-hardening.test.ts tests/format.test.ts tests/lifecycle.test.ts tests/privateFile.test.ts tests/reaction.test.ts tests/setupWizard.test.ts tests/tgQueue.test.ts tests/autoReply.test.ts tests/bridge-mapping.test.ts tests/social-video-reconnect.test.ts tests/issue47.test.ts tests/media.test.ts tests/store.test.ts tests/sent-cache.test.ts tests/history-audit.test.ts tests/history-audit-service.test.ts tests/dataCleanup.test.ts tests/dataCleanupRuntime.test.ts tests/dataCleanupService.test.ts",
     "test:browser": "node scripts/unit-facebook-browser-session.mjs"
   },
   "dependencies": {
