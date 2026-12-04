@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { planDataCleanup } from '../src/utils/dataCleanup.js';
+import { executeDataCleanup, planDataCleanup } from '../src/utils/dataCleanup.js';
 
 const now = new Date('2026-12-04T00:00:00Z');
 const day = 86400000;
@@ -75,5 +75,83 @@ test('file count cap is strict', t => fixture(root => {
   const result = plan(root);
   assert.equal(result.totalFiles, 50_001); assert.equal(result.overLimit, true);
   t.mock.restoreAll();
+}));
+
+test('dry run preserves files and execution removes only eligible cache and media', () => fixture(root => {
+  const cache = file(root, 'data/fb-profile/Cache/entry');
+  const media = file(root, 'tmp/old.mp4', 15);
+  const auth = file(root, 'data/fb-profile/Cookies');
+  const job = file(root, 'data/jobs/pending.json');
+  const debug = file(root, 'data/debug_old.txt', 31);
+  const options = { root, now, busyProfilePaths: [] };
+  const dry = executeDataCleanup(options);
+  assert.equal(dry.deleted.length, 0); assert.equal(dry.freedBytes, 0);
+  for (const p of [cache, media, auth, job, debug]) assert.equal(fs.readFileSync(p, 'utf8'), 'abc');
+  const result = executeDataCleanup({ ...options, dryRun: false });
+  assert.equal(result.deleted.length, 2); assert.equal(result.freedBytes, 6);
+  for (const p of [cache, media]) assert.equal(fs.existsSync(p), false);
+  for (const p of [auth, job, debug]) assert.equal(fs.readFileSync(p, 'utf8'), 'abc');
+}));
+
+test('fresh busy status, missing files and changed content skip candidates', () => fixture(root => {
+  const cache = file(root, 'data/fb-profile/Cache/entry');
+  const missing = file(root, 'tmp/a.mp4', 15);
+  const changed = file(root, 'tmp/b.mp4', 15);
+  let calls = 0;
+  const result = executeDataCleanup({ root, now, busyProfilePaths: [], dryRun: false, busyProfileProvider: () => {
+    if (++calls === 2) { fs.unlinkSync(missing); fs.writeFileSync(changed, 'xyz'); }
+    return calls === 1 ? [] : ['data/fb-profile'];
+  } });
+  assert.equal(result.deleted.length, 0); assert.equal(result.skipped.length, 3);
+  assert.equal(fs.readFileSync(cache, 'utf8'), 'abc'); assert.equal(fs.readFileSync(changed, 'utf8'), 'xyz');
+}));
+
+test('late protected entries and links prevent cache deletion', t => fixture(root => {
+  const cache = file(root, 'data/fb-profile/Cache/entry');
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'cleanup-external-'));
+  try {
+    const secret = path.join(outside, 'secret'); fs.writeFileSync(secret, 'safe');
+    let calls = 0;
+    const result = executeDataCleanup({ root, now, busyProfilePaths: [], dryRun: false, busyProfileProvider: () => {
+      if (++calls === 2) {
+        file(root, 'data/fb-profile/Cache/Cookies');
+        try { fs.symlinkSync(outside, path.join(root, 'data/fb-profile/Cache/link'), 'junction'); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error; t.diagnostic('junction privilege unavailable'); }
+      }
+      return [];
+    } });
+    assert.equal(result.deleted.length, 0); assert.equal(fs.existsSync(cache), true);
+    assert.equal(fs.readFileSync(secret, 'utf8'), 'safe');
+    assert.equal(fs.existsSync(path.join(root, 'data/fb-profile/Cache/Cookies')), true);
+  } finally { fs.rmSync(outside, { recursive: true, force: true }); }
+}));
+
+test('over-limit plan refuses every deletion', () => fixture(root => {
+  const small = file(root, 'tmp/small.mp4', 15);
+  const large = file(root, 'tmp/large.mp4', 15); fs.truncateSync(large, 3 * 1024 ** 3 + 1);
+  fs.utimesSync(large, (now.getTime() - 15 * day) / 1000, (now.getTime() - 15 * day) / 1000);
+  const result = executeDataCleanup({ root, now, busyProfilePaths: [], dryRun: false });
+  assert.equal(result.plan.overLimit, true); assert.equal(result.deleted.length, 0);
+  assert.equal(fs.existsSync(small), true); assert.equal(fs.existsSync(large), true);
+}));
+
+test('new profile lock or external junction blocks deletion', t => fixture(root => {
+  const cache = file(root, 'data/one-profile/Cache/entry');
+  const linkedCache = file(root, 'data/two-profile/Cache/entry');
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'cleanup-external-'));
+  try {
+    const secret = path.join(outside, 'secret'); fs.writeFileSync(secret, 'safe');
+    let calls = 0;
+    const result = executeDataCleanup({ root, now, busyProfilePaths: [], dryRun: false, busyProfileProvider: () => {
+      if (++calls === 2) {
+        file(root, 'data/one-profile/SingletonLock');
+        try { fs.symlinkSync(outside, path.join(root, 'data/two-profile/Cache/link'), 'junction'); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error; t.skip('junction privilege unavailable'); }
+      }
+      return [];
+    } });
+    assert.equal(result.deleted.length, 0); assert.equal(fs.existsSync(cache), true); assert.equal(fs.existsSync(linkedCache), true);
+    assert.equal(fs.readFileSync(secret, 'utf8'), 'safe');
+  } finally { fs.rmSync(outside, { recursive: true, force: true }); }
 }));
 

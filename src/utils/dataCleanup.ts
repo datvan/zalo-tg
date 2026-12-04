@@ -12,6 +12,10 @@ export type DataCleanupOptions = { root: string; now: Date; busyProfilePaths: st
 export type DataCleanupPlan = { generatedAt: string; root: string; candidates: Candidate[]; totalBytes: number; totalFiles: number; warnings: string[]; overLimit: boolean };
 
 export function planDataCleanup(options: DataCleanupOptions): DataCleanupPlan {
+  return plan(options);
+}
+
+function plan(options: DataCleanupOptions, snapshots?: Map<string, string>): DataCleanupPlan {
   const root = path.resolve(options.root);
   const warnings: string[] = [];
   const candidates: Candidate[] = [];
@@ -56,7 +60,12 @@ export function planDataCleanup(options: DataCleanupOptions): DataCleanupPlan {
   };
   const add = (p: string, rule: string) => {
     const result = measure(p);
-    if (result) candidates.push({ path: path.relative(root, p), rule, ...result });
+    if (result) {
+      try {
+        if (snapshots) snapshots.set(path.relative(root, p), snapshot(root, p));
+        candidates.push({ path: path.relative(root, p), rule, ...result });
+      } catch (error) { warn(p, error); }
+    }
   };
   const old = (stat: fs.Stats, days: number) => stat.mtimeMs < options.now.getTime() - days * DAY;
   const data = path.join(root, 'data');
@@ -103,6 +112,67 @@ export function planDataCleanup(options: DataCleanupOptions): DataCleanupPlan {
   const totalBytes = candidates.reduce((sum, c) => sum + c.bytes, 0);
   const totalFiles = candidates.reduce((sum, c) => sum + c.fileCount, 0);
   return { generatedAt: options.now.toISOString(), root, candidates, totalBytes, totalFiles, warnings, overLimit: totalBytes > 3 * 1024 ** 3 || totalFiles > 50_000 };
+}
+
+export type DataCleanupExecuteOptions = DataCleanupOptions & { dryRun?: boolean; busyProfileProvider?: () => string[] };
+export type DataCleanupResult = { plan: DataCleanupPlan; deleted: Candidate[]; skipped: { path: string; reason: string }[]; errors: { path: string; error: string }[]; freedBytes: number };
+
+function inspectForRemoval(root: string, p: string): fs.Stats {
+  const inside = (value: string) => { const rel = path.relative(root, value); return rel === '' || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`)); };
+  if (!inside(p)) throw new Error('outside root');
+  let current = root;
+  for (const part of ['', ...path.relative(root, p).split(path.sep).filter(Boolean)]) {
+    if (part) current = path.join(current, part);
+    const stat = fs.lstatSync(current);
+    if (stat.isSymbolicLink() || !inside(fs.realpathSync(current))) throw new Error('symlink, junction or outside root');
+    if (part && (protectedName.test(part) || lockName.test(part) || /\.json$/i.test(part) || /(?:job|auth|token|secret|session)/i.test(part))) throw new Error('protected entry');
+  }
+  return fs.lstatSync(p);
+}
+
+function snapshot(root: string, p: string): string {
+  const stat = inspectForRemoval(root, p);
+  if (!stat.isFile() && !stat.isDirectory()) throw new Error('unsupported entry');
+  return JSON.stringify([[stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeMs, stat.ctimeMs], stat.isDirectory() ? fs.readdirSync(p).sort().map(name => [name, snapshot(root, path.join(p, name))]) : null]);
+}
+
+// Checks and removal are not atomic; concurrent replacements can still race them.
+export function executeDataCleanup(options: DataCleanupExecuteOptions): DataCleanupResult {
+  const snapshots = new Map<string, string>();
+  const initial = plan({ ...options, busyProfilePaths: [...options.busyProfilePaths, ...(options.busyProfileProvider?.() ?? [])] }, snapshots);
+  const result: DataCleanupResult = { plan: initial, deleted: [], skipped: [], errors: [], freedBytes: 0 };
+  if (options.dryRun !== false || initial.overLimit) return result;
+  const remove = (p: string): void => {
+    const stat = inspectForRemoval(initial.root, p);
+    if (stat.isFile()) { fs.unlinkSync(p); result.freedBytes += stat.size; return; }
+    if (!stat.isDirectory()) throw new Error('unsupported entry');
+    for (const name of fs.readdirSync(p)) remove(path.join(p, name));
+    inspectForRemoval(initial.root, p);
+    fs.rmdirSync(p);
+  };
+  for (const candidate of initial.candidates) {
+    if (candidate.rule !== 'browser-cache' && candidate.rule !== 'temporary-media') {
+      result.skipped.push({ path: candidate.path, reason: 'rule excluded from execution' }); continue;
+    }
+    const target = path.join(initial.root, candidate.path);
+    try {
+      const busyProfilePaths = [...options.busyProfilePaths, ...(options.busyProfileProvider?.() ?? [])];
+      const fresh = planDataCleanup({ ...options, busyProfilePaths });
+      const match = fresh.candidates.find(c => c.path === candidate.path && c.rule === candidate.rule && c.bytes === candidate.bytes && c.fileCount === candidate.fileCount);
+      if (fresh.overLimit) {
+        result.skipped.push({ path: candidate.path, reason: 'fresh plan over limit' }); break;
+      }
+      if (!match || snapshot(initial.root, target) !== snapshots.get(candidate.path)) {
+        result.skipped.push({ path: candidate.path, reason: 'changed or no longer eligible' }); continue;
+      }
+      remove(target);
+      result.deleted.push(candidate);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') result.skipped.push({ path: candidate.path, reason: 'missing or changed' });
+      else result.errors.push({ path: candidate.path, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return result;
 }
 
 
