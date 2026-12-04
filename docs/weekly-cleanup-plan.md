@@ -1,6 +1,17 @@
 # Plan: weekly self-cleanup of data (zalo-tg)
 
-Status: plan only, nothing implemented. Written 2026-12-04.
+Status: implemented in code, not yet deployed or verified with real Telegram delivery (2026-12-04). The original design below is historical; the safety decisions in this section override it.
+
+## Implemented scope and safety decisions
+
+- `dataCleanup.ts`: plans candidates and executes only allowlisted temporary media older than 14 days. Browser caches, debug files and old backups are report-only. All durable job JSON, receipts, dedupe indices, mapping files and authentication state are preserved.
+- Browser-cache deletion is **disabled**: process inspection is incomplete on this machine and a point-in-time process check cannot guarantee exclusive profile use. Do not enable it without an actual profile lease. Old profile deletion also remains manual.
+- `dataCleanupService.ts`: Sunday 04:00 Asia/Ho_Chi_Minh, persisted weekly slots, first two completed scheduled runs are dry-run. `CLEANUP_ENABLED=1` permits later real temporary-media cleanup; `CLEANUP_FORCE_DRY_RUN=1` always prevents deletion.
+- Exclusive cleanup lock prevents simultaneous cleaners. An uncertain stale lock requires manual recovery after confirming no cleaner is running; do not delete it automatically. Interrupted slots are skipped and the next scheduled run stays dry-run.
+- `dataCleanupRuntime.ts`: checks video, durable pending/running and Telegram queues; skips cleanup while busy. Requires a single bridge instance. Browser discovery failure is reported, not interpreted as proof profiles are idle.
+- Startup/shutdown wiring and configured `ADMIN_USER_IDS` summaries are implemented. Live delivery, deployment and default production configuration remain unverified.
+- Manual command: `node scripts/cleanup-dry.mjs` (never deletes, sends messages or writes scheduler state).
+- Verified locally: build; cleanup/queue tests 37 pass and 1 Windows symlink privilege skip; manual dry-run passes with zero eligible media at the time checked. These are not proof of live scheduler/Telegram operation.
 
 ## Why
 On 2026-12-04 the folder was 3.3 GB. Measured causes:

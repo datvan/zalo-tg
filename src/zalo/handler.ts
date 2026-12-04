@@ -13,7 +13,7 @@ import { markHealth } from '../health.js';
 import { tgBot } from '../telegram/bot.js';
 import { config } from '../config.js';
 import { downloadToTemp, downloadToTempFromCandidates, telegramMediaBatches, cleanTemp, encodeVideoToH265, getVideoInfo } from '../utils/media.js';
-import { extractSocialVideoUrl, enqueueSocialVideo, prepareTelegramVideoPaths } from '../utils/socialVideo.js';
+import { extractSocialVideoUrl, canEnqueueSocialVideo, tryEnqueueSocialVideo, prepareTelegramVideoPaths } from '../utils/socialVideo.js';
 import { beginSocialVideoJob, completeSocialVideoJob, createDurableSocialVideoJob, failSocialVideoJob, listReplayableSocialVideoJobs, type DurableSocialVideoJob } from '../utils/durableSocialVideoQueue.js';
 import { consumeSelfVideoMessage, consumeSelfVideoUrl } from '../utils/selfVideoCaption.js';
 import { applyMentionsHtml, formatGroupMsgHtml, formatGroupMsg, groupCaption, topicName, truncate, escapeHtml } from '../utils/format.js';
@@ -302,14 +302,33 @@ export function setupZaloHandler(api: ZaloAPI, getCurrentApi: () => ZaloAPI | nu
     if (!started || started.operatorHold || started.status !== 'running') return;
     if (await runDurableSocialVideoJob(getCurrentApi, started, saveMapping, sendOptions)) completeSocialVideoJob(started.id);
   };
-  const enqueueDurableZaloSocialVideoJob = (job: DurableSocialVideoJob, sendOptions?: { message_thread_id: number; parse_mode: 'HTML'; caption?: string }, saveMapping?: (sent: { message_id: number }) => void): void => {
-    if (!canAutoRepostSocialVideoGroup(job.zaloId, job.threadType)) {
-      console.log(`[SocialVideo][Durable] skipped disallowed topic=${job.topicId} job=${job.id}`);
-      return;
+  // Failed jobs are checked as retry candidates; enqueue requires the caller to transition them to pending first.
+  const canEnqueue = (job: DurableSocialVideoJob) => {
+    if (!getCurrentApi()) return { accepted: false, reason: 'unavailable' } as const;
+    if (!canAutoRepostSocialVideoGroup(job.zaloId, job.threadType)) return { accepted: false, reason: 'disallowed' } as const;
+    if (job.operatorHold) return { accepted: false, reason: 'held' } as const;
+    if (queuedDurableZaloSocialVideoJobs.has(job.id) || scheduledDurableZaloSocialVideoRetries.has(job.id)) return { accepted: false, reason: 'duplicate' } as const;
+    if (job.status === 'done' || job.status === 'skipped') return { accepted: false, reason: 'status' } as const;
+    return canEnqueueSocialVideo(`zalo:${job.threadType}:${job.zaloId}`, job.id);
+  };
+  const enqueueDurableZaloSocialVideoJob = (job: DurableSocialVideoJob, sendOptions?: { message_thread_id: number; parse_mode: 'HTML'; caption?: string }, saveMapping?: (sent: { message_id: number }) => void) => {
+    const admission = canEnqueue(job);
+    if (!admission.accepted) {
+      if (admission.reason === 'disallowed') console.log(`[SocialVideo][Durable] skipped disallowed topic=${job.topicId} job=${job.id}`);
+      const queueAdmission = admission.reason === 'unavailable' && !job.operatorHold && !queuedDurableZaloSocialVideoJobs.has(job.id) && !scheduledDurableZaloSocialVideoRetries.has(job.id) && !['done', 'failed', 'skipped'].includes(job.status) && canAutoRepostSocialVideoGroup(job.zaloId, job.threadType)
+        ? canEnqueueSocialVideo(`zalo:${job.threadType}:${job.zaloId}`, job.id) : admission;
+      if (!queueAdmission.accepted && (queueAdmission.reason === 'full' || queueAdmission.reason === 'stopping')) {
+        const error = new Error(queueAdmission.reason === 'stopping' ? 'Social video queue stopping' : `Social video queue full for zalo:${job.threadType}:${job.zaloId}`);
+        void Promise.resolve().then(() => {
+          const failed = failSocialVideoJob(job.id, error);
+          if (failed?.status === 'pending') scheduleDurableZaloRetry(failed, 30_000);
+        });
+      }
+      return admission;
     }
-    if (job.operatorHold || queuedDurableZaloSocialVideoJobs.has(job.id) || job.status === 'done' || job.status === 'failed' || job.status === 'skipped') return;
+    if (job.status === 'failed') return { accepted: false, reason: 'status' } as const;
     queuedDurableZaloSocialVideoJobs.add(job.id);
-    void enqueueSocialVideo(`zalo:${job.threadType}:${job.zaloId}`, `${job.label}:zalo`, async () => {
+    const result = tryEnqueueSocialVideo(`zalo:${job.threadType}:${job.zaloId}`, `${job.label}:zalo`, async () => {
       try {
         await runDurableZaloSocialVideoJob(job, sendOptions ?? { message_thread_id: job.topicId, parse_mode: 'HTML' }, saveMapping);
       } catch (err) {
@@ -327,10 +346,16 @@ export function setupZaloHandler(api: ZaloAPI, getCurrentApi: () => ZaloAPI | nu
           try { await getCurrentApi()?.sendMessage({ msg: failureText }, failed.zaloId, failed.threadType); } catch { /* ignore */ }
         }
       }
-    }, job.id).catch(err => {
+    }, job.id);
+    if (!result.accepted) {
+      queuedDurableZaloSocialVideoJobs.delete(job.id);
+      return result;
+    }
+    void result.completion.catch(err => {
       const failed = failSocialVideoJob(job.id, err);
       if (failed?.status === 'pending') scheduleDurableZaloRetry(failed, 30_000);
     }).finally(() => queuedDurableZaloSocialVideoJobs.delete(job.id));
+    return { accepted: true } as const;
   };
   const replayDurableZaloSocialVideoJobs = (): void => {
     const jobs = listReplayableSocialVideoJobs().filter(job => job.source === 'zalo' && job.target === 'telegram' && canAutoRepostSocialVideoGroup(job.zaloId, job.threadType));
@@ -1343,6 +1368,7 @@ export function setupZaloHandler(api: ZaloAPI, getCurrentApi: () => ZaloAPI | nu
   });
   return {
     enqueue: enqueueDurableZaloSocialVideoJob,
+    canEnqueue,
     replay: replayDurableZaloSocialVideoJobs,
     stopRetries: () => {
       for (const timer of scheduledDurableZaloSocialVideoRetries.values()) clearTimeout(timer);

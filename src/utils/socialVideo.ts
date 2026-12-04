@@ -255,29 +255,33 @@ function pumpQueues(): void {
     });
 }
 
-export function enqueueSocialVideo<T>(threadKey: string, label: string, run: () => Promise<T>, dedupKey?: string): Promise<T | undefined> {
-  if (!accepting) return Promise.reject(new Error('Social video queue stopping'));
+export type SocialVideoAdmission = { accepted: true } | { accepted: false; reason: 'stopping' | 'duplicate' | 'full' };
+
+// Snapshot only: admission can change after an async yield. Acceptance is not delivery or durable receipt persistence.
+export function canEnqueueSocialVideo(threadKey: string, dedupKey?: string): SocialVideoAdmission {
+  if (!accepting) return { accepted: false, reason: 'stopping' };
+  const timestamp = dedupKey ? dedupKeys.get(`${threadKey}:${dedupKey}`) : undefined;
+  if (timestamp !== undefined && Date.now() - timestamp <= DEDUP_TTL_MS) return { accepted: false, reason: 'duplicate' };
+  if ((queues.get(threadKey)?.length ?? 0) >= MAX_QUEUE_PER_THREAD) return { accepted: false, reason: 'full' };
+  return { accepted: true };
+}
+
+export function tryEnqueueSocialVideo<T>(threadKey: string, label: string, run: () => Promise<T>, dedupKey?: string):
+  { accepted: true; completion: Promise<T | undefined> } | { accepted: false; reason: 'stopping' | 'duplicate' | 'full' } {
+  const admission = canEnqueueSocialVideo(threadKey, dedupKey);
+  if (!admission.accepted) return admission;
   const now = Date.now();
   for (const [key, ts] of dedupKeys) {
     if (now - ts > DEDUP_TTL_MS) dedupKeys.delete(key);
   }
   const scopedDedupKey = dedupKey ? `${threadKey}:${dedupKey}` : undefined;
-  if (scopedDedupKey && dedupKeys.has(scopedDedupKey)) {
-    console.log(`[SocialVideo][Queue] SKIP duplicate label=${label} thread=${threadKey} key=${dedupKey}`);
-    return Promise.resolve(undefined);
-  }
   if (scopedDedupKey) dedupKeys.set(scopedDedupKey, now);
-
   const queue = queues.get(threadKey) ?? [];
-  if (queue.length >= MAX_QUEUE_PER_THREAD) {
-    if (scopedDedupKey) dedupKeys.delete(scopedDedupKey);
-    return Promise.reject(new Error(`Social video queue full for ${threadKey}`));
-  }
   queues.set(threadKey, queue);
   const position = queue.length + (globalRunning ? 1 : 0) + 1;
   markHealth({ queueLength: queue.length + 1 + (globalRunning ? 1 : 0) });
   console.log(`[SocialVideo][Queue] QUEUED label=${label} thread=${threadKey} position=${position}${dedupKey ? ` key=${dedupKey}` : ''}`);
-  return new Promise<T | undefined>((resolve, reject) => {
+  const completion = new Promise<T | undefined>((resolve, reject) => {
     queue.push({
       label,
       run: run as () => Promise<unknown>,
@@ -298,6 +302,17 @@ export function enqueueSocialVideo<T>(threadKey: string, label: string, run: () 
     });
     pumpQueues();
   });
+  return { accepted: true, completion };
+}
+
+export function enqueueSocialVideo<T>(threadKey: string, label: string, run: () => Promise<T>, dedupKey?: string): Promise<T | undefined> {
+  const result = tryEnqueueSocialVideo(threadKey, label, run, dedupKey);
+  if (result.accepted) return result.completion;
+  if (result.reason === 'duplicate') {
+    console.log(`[SocialVideo][Queue] SKIP duplicate label=${label} thread=${threadKey} key=${dedupKey}`);
+    return Promise.resolve(undefined);
+  }
+  return Promise.reject(new Error(result.reason === 'stopping' ? 'Social video queue stopping' : `Social video queue full for ${threadKey}`));
 }
 
 async function hasVideoStream(inputPath: string): Promise<boolean> {

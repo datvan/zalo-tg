@@ -8,12 +8,41 @@ export function extractSocialVideoUrl(text: string): string | undefined {
 
 /** Keep non-video social posts visible to the queue/audit instead of silently dropping them. */
 export function extractSocialPostUrls(text: string): string[] {
+  text = normalizeTikTokPreview(text);
   const urls = [...text.matchAll(/https?:\/\/[^\s"'<>\\\]}]+/ig)].map(m => unwrapFacebookLoginUrl(m[0].replace(/[\])}>.,!?'\"]+$/, '')));
   return [...new Map(urls.filter(url => {
     try {
       return /(^|\.)(tiktok\.com|youtube\.com|youtu\.be|facebook\.com|fb\.watch|threads\.com|threads\.net|vk\.com|vkvideo\.ru|instagram\.com|twitter\.com|x\.com|reddit\.com|redd\.it)$/.test(new URL(url).hostname.toLowerCase());
     } catch { return false; }
   }).map(url => [canonicalSocialVideoKey(url), url])).values()];
+}
+
+function normalizeTikTokPreview(text: string): string {
+  try {
+    const card = JSON.parse(text);
+    if (!card || typeof card !== 'object' || Array.isArray(card) || card.action !== 'recommened.link'
+      || typeof card.title !== 'string' || typeof card.href !== 'string') return text;
+    const title = new URL(card.title);
+    const href = new URL(card.href);
+    if (!/^https?:$/.test(title.protocol) || !/^(vt|vm)\.tiktok\.com$/i.test(title.hostname)
+      || !/^\/[^/]+\/?$/.test(title.pathname) || title.search || title.hash
+      || !/^https?:$/.test(href.protocol) || !/^(www\.|m\.)?tiktok\.com$/i.test(href.hostname)) return text;
+    const productId = href.pathname.match(/^\/view\/product\/(\d+)\/?$/i)?.[1];
+    const params = href.searchParams.getAll('ec_search_share_params');
+    if (!productId || params.length !== 1) return text;
+    const meta = JSON.parse(params[0]);
+    if (!meta || meta.product_id !== productId || typeof meta.group_id !== 'string' || !/^\d+$/.test(meta.group_id)
+      || (meta.share_material !== undefined && meta.share_material !== 'product_card')
+      || (meta.share_material_id !== undefined && meta.share_material_id !== productId)) return text;
+    if (meta.token_type === 'product_card' && meta.group_id === productId && meta.enter_from === 'mall') {
+      card.title = '';
+      card.href = '';
+    } else if (meta.token_type === 'video' && meta.group_id !== productId && typeof meta.enter_from === 'string' && meta.enter_from) {
+      card.title = '';
+      card.href = `https://www.tiktok.com/@_/video/${meta.group_id}`;
+    } else return text;
+    return JSON.stringify(card);
+  } catch { return text; }
 }
 
 function unwrapFacebookLoginUrl(url: string): string {
@@ -30,6 +59,7 @@ function unwrapFacebookLoginUrl(url: string): string {
 }
 
 export function extractSocialVideoUrls(text: string): string[] {
+  text = normalizeTikTokPreview(text);
   const urls: string[] = [];
   const seen = new Set<string>();
   for (const match of text.matchAll(SOCIAL_VIDEO_RE_GLOBAL)) {
@@ -70,6 +100,8 @@ export function canonicalSocialVideoKey(url: string): string {
     if (host.includes('tiktok.com')) {
       const postMatch = u.pathname.match(/\/(video|photo)\/(\d+)/i);
       if (postMatch) return `tiktok:${postMatch[1].toLowerCase()}:${postMatch[2]}`;
+      const productId = u.pathname.match(/^\/view\/product\/(\d+)\/?$/i)?.[1];
+      if (productId) return `tiktok:product:${productId}`;
       const shortCode = u.pathname.split('/').filter(Boolean)[0];
       return `tiktok:short:${shortCode || url}`;
     }

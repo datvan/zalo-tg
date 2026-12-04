@@ -1,8 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { tgQueue } from '../src/utils/tgQueue.js';
+import { getTgQueueState, tgQueue } from '../src/utils/tgQueue.js';
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+test('queue state tracks running, queued, completion and failure', async () => {
+  assert.deepEqual(getTgQueueState(), { running: 0, queued: 0, isBusy: false });
+  const releases: Array<() => void> = [];
+  const jobs = Array.from({ length: 6 }, () => tgQueue(() => new Promise<void>(resolve => releases.push(resolve))));
+  assert.deepEqual(getTgQueueState(), { running: 5, queued: 1, isBusy: true });
+  releases.shift()!();
+  await sleep(0);
+  assert.deepEqual(getTgQueueState(), { running: 5, queued: 0, isBusy: true });
+  releases.forEach(resolve => resolve());
+  await Promise.all(jobs);
+  assert.deepEqual(getTgQueueState(), { running: 0, queued: 0, isBusy: false });
+  await assert.rejects(tgQueue(async () => { throw new Error('permanent'); }));
+  assert.deepEqual(getTgQueueState(), { running: 0, queued: 0, isBusy: false });
+});
 
 test('tgQueue limits concurrent Telegram calls to five and preserves all results', async () => {
   let active = 0;
