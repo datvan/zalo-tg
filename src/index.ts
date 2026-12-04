@@ -270,6 +270,7 @@ async function main(): Promise<void> {
     async (newApi) => { await installZaloApi(newApi); },
     claimCoordinator,
     historyAudit.run,
+    api => api === activeZaloApi && zaloSocialVideo === wiredZaloApis.get(api as object) ? zaloSocialVideo : null,
   );
 
   // ── Start Telegram bot so /login can be received immediately ───────────────

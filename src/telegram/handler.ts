@@ -23,6 +23,57 @@ import { escapeHtml } from '../utils/format.js';
 import { markHealth } from '../health.js';
 import { canAutoRepostSocialVideoGroup } from '../utils/socialVideoPolicy.js';
 import { randomUUID } from 'node:crypto';
+import type { Context } from 'telegraf';
+import { getSocialVideoJob, retryFailedSocialVideoJob } from '../utils/durableSocialVideoQueue.js';
+import type { setupZaloHandler } from '../zalo/handler.js';
+
+type RetryHandler = Pick<ReturnType<typeof setupZaloHandler>, 'canEnqueue' | 'enqueue'>;
+
+export function createAdminSocialVideoRetry(
+  getHandler: () => RetryHandler | null,
+  queue = { get: getSocialVideoJob, retry: retryFailedSocialVideoJob },
+) {
+  const admitting = new Set<string>();
+  return async (ctx: Context, id: string): Promise<void> => {
+    if (!canUseBridge(ctx) || !config.telegram.adminUserIds.includes(ctx.from!.id)) { await rejectUnauthorized(ctx); return; }
+    if (!/^[A-Za-z0-9_-]{1,200}$/.test(id)) { await ctx.reply('ID không hợp lệ. Dùng /retry_social_job <exact-id>.'); return; }
+    if (admitting.has(id)) { await ctx.reply('Job đang được xử lý yêu cầu retry.'); return; }
+    admitting.add(id);
+    let message: string;
+    let transitioned = false;
+    try {
+      const job = queue.get(id);
+      const handler = getHandler();
+      if (!job || job.id !== id || job.source !== 'zalo' || job.target !== 'telegram' || job.mirrorSource !== true || job.status !== 'failed' || job.operatorHold || !canAutoRepostSocialVideoGroup(job.zaloId, job.threadType)) {
+        message = 'Job không đủ điều kiện retry.';
+      } else if (!handler) {
+        message = 'Zalo chưa kết nối hoặc handler chưa sẵn sàng.';
+      } else {
+        const admission = handler.canEnqueue(job);
+        if (!admission.accepted) {
+          message = `Không thể đưa job vào hàng đợi: ${admission.reason}.`;
+        } else {
+          const pending = queue.retry(id, 1, `Telegram admin ${ctx.from!.id} requested retry`);
+          if (!pending || pending.id !== id || pending.status !== 'pending') {
+            message = 'Không thể chuyển job sang pending.';
+          } else {
+            transitioned = true;
+            const result = handler.enqueue(pending);
+            message = result.accepted
+              ? 'Đã đưa job vào hàng đợi, chưa xác nhận gửi. Cần gửi thành công tới cả Telegram và Zalo; worker dùng receipt hiện có.'
+              : `Job đã chuyển sang pending nhưng chưa vào hàng đợi: ${result.reason}.`;
+          }
+        }
+      }
+    } catch (err) {
+      console.error('[SocialVideo][AdminRetry]', err);
+      message = transitioned ? 'Job đã chuyển sang pending nhưng chưa xác nhận vào hàng đợi.' : 'Không thể xử lý retry; kiểm tra trạng thái job.';
+    } finally {
+      admitting.delete(id);
+    }
+    await ctx.reply(message);
+  };
+}
 
 function toSendMessageQuote(quote: ZaloQuoteData): SendMessageQuote {
   return {
@@ -185,9 +236,15 @@ export function setupTelegramHandler(
   onZaloLogin: (api: ZaloAPI) => Promise<void>,
   prepareLogin?: () => (() => void) | null,
   auditHistory?: (request: unknown) => Promise<{ status: string; counts?: Record<string, number>; coverage?: string }>,
+  getRetryHandler?: (api: ZaloAPI) => RetryHandler | null,
 ): (api: ZaloAPI | null) => void {
   /** Mutable reference so /login can swap in a new API instance. */
   let currentApi: ZaloAPI | null = initialApi;
+  const retrySocialJob = createAdminSocialVideoRetry(() => currentApi ? getRetryHandler?.(currentApi) ?? null : null);
+  tgBot.command('retry_social_job', async ctx => {
+    const match = /^\/retry_social_job(?:@[A-Za-z0-9_]+)?\s+([^\s]+)\s*$/.exec(ctx.message.text);
+    await retrySocialJob(ctx, match?.[1] ?? '');
+  });
   tgBot.command('history', async ctx => {
     if (!canUseBridge(ctx)) { await rejectUnauthorized(ctx); return; }
     const topicId = 'message_thread_id' in ctx.message ? ctx.message.message_thread_id : undefined;
