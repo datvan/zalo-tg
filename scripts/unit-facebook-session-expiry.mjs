@@ -32,7 +32,8 @@ try {
 
   let cookies = [cookie('c_user', 3 * day), cookie('xs', day)];
   let loginForm = false;
-  const page = { url: () => 'https://facebook.com/', $: async () => ({}), goto: async () => {}, evaluate: async () => ({ hasLoginForm: loginForm, title: 'Facebook' }), close: async () => {} };
+  let unknown = false;
+  const page = { url: () => 'https://facebook.com/', $: async () => unknown ? null : ({}), goto: async () => {}, evaluate: async () => ({ hasLoginForm: loginForm, title: 'Facebook' }), close: async () => {} };
   puppeteer.launch = async () => ({
     on() {}, newPage: async () => page, cookies: async () => cookies,
   });
@@ -66,6 +67,12 @@ try {
   await tick();
   assert.equal(dead.length, 1, 'existing dead-session alert must still work');
   assert.equal(warnings.length, 2);
+  loginForm = false; unknown = true;
+  await tick(); await tick();
+  assert.equal(dead.length, 1);
+  await tick(); await tick();
+  assert.equal(dead.length, 2, 'unknown state alerts once after three checks');
+  assert.match(dead[1], /health check failed/);
   console.log('Facebook cookie expiry and watchdog alert checks ok');
 } finally {
   puppeteer.launch = originalLaunch;

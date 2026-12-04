@@ -440,6 +440,7 @@ export interface H265EncodeOptions {
   videoFilter?: string;
   outputPath?: string;
   sizeGuardedDeps?: SizeGuardedFfmpegDeps;
+  skipAudioBoost?: boolean;
 }
 
 export interface H265EncodedResult {
@@ -547,9 +548,10 @@ export async function encodeH265(inputPath: string, options: H265EncodeOptions =
   const probe = options.probe ?? await probeMedia(inputPath);
   if (requireAudio && !probe.audio) throw new AudioRequiredError(inputPath);
 
-  const measured = probe.audio ? await measureAudioLoudness(inputPath) : undefined;
+  const social = (purpose === 'social' || purpose === 'social-segment') && (options.skipAudioBoost ?? !/^(0|false|off)$/i.test(process.env.AUDIO_LOUDNORM_ENABLED?.trim() ?? ''));
+  const measured = probe.audio && !social ? await measureAudioLoudness(inputPath) : undefined;
   const audio = {
-    ...decideAudioNormalization({ hasAudio: Boolean(probe.audio), ...measured }),
+    ...(social ? { kind: 'none' as const, gainDb: 0 } : decideAudioNormalization({ hasAudio: Boolean(probe.audio), ...measured })),
     audioCompatible: !probe.audio || (
       probe.audio.codec.toLowerCase() === 'aac'
       && (probe.audio.channels === undefined || probe.audio.channels <= 2)

@@ -3,6 +3,7 @@ import { createWriteStream, readFileSync, writeFileSync, unlinkSync } from 'fs';
 import { spawn } from 'child_process';
 import { Readable } from 'stream';
 import { facebookCookieHeader, getFacebookBrowser } from './facebookBrowserSession.js';
+import { classifyFacebookFailure, SocialVideoSkip } from './socialVideoClassification.js';
 
 async function downloadWithFetch(url: string, outPath: string): Promise<void> {
   const cookie = await facebookCookieHeader();
@@ -143,14 +144,14 @@ function extractFacebookVideoId(url: string): string | undefined {
   return undefined;
 }
 
-export function resolveFacebookVideoId(url: string, html: string): string | undefined {
+export function facebookVideoResolution(url: string, html: string): { id?: string; ambiguous: boolean } {
   const directId = extractFacebookVideoId(url);
-  if (directId) return directId;
+  if (directId) return { id: directId, ambiguous: false };
   const parsed = new URL(url);
   const postId = parsed.searchParams.get('story_fbid')
     ?? parsed.pathname.match(/\/posts\/(?:[^/]+\/)?(\d+)\/?$/)?.[1]
     ?? parsed.pathname.match(/^\/groups\/[^/]+\/permalink\/(\d+)\/?$/)?.[1];
-  if (!postId) return undefined;
+  if (!postId) return { ambiguous: false };
   const ids = new Set<string>();
   const collect = (value: unknown): void => {
     if (!value || typeof value !== 'object') return;
@@ -168,7 +169,37 @@ export function resolveFacebookVideoId(url: string, html: string): string | unde
   for (const script of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
     try { visit(JSON.parse(script[1])); } catch { /* executable script */ }
   }
-  return ids.size === 1 ? [...ids][0] : undefined;
+  return { id: ids.size === 1 ? [...ids][0] : undefined, ambiguous: ids.size > 1 };
+}
+
+export function resolveFacebookVideoId(url: string, html: string): string | undefined {
+  return facebookVideoResolution(url, html).id;
+}
+
+export async function facebookMissingVideoReason(url: string, ambiguous: boolean, authenticated: () => Promise<boolean>, probe: () => Promise<string>): Promise<'not-video' | undefined> {
+  let pathMatch = false;
+  let auth: string = 'not checked';
+  let stderr = '';
+  const safeLog = (value: string) => value.replace(/(?:cookie|authorization)[^\r\n]*/gi, '[redacted]')
+    .replace(/\S+\t(?:TRUE|FALSE)\t[^\r\n]*/gi, '[redacted]')
+    .replace(/\b(?:c_user|xs|datr|sb)=[^\s;]+/gi, '[redacted]')
+    .replace(/https?:\/\/\S+/gi, '[url]')
+    .replace(/[\r\n]+/g, ' ').slice(0, 160);
+  try {
+    pathMatch = /\/(?:share\/p|posts|permalink)\/|\/story\.php$/i.test(new URL(url).pathname);
+    if (ambiguous || !pathMatch) return undefined;
+    auth = String(await authenticated());
+    if (auth !== 'true') return undefined;
+    stderr = await probe();
+    return classifyFacebookFailure(stderr, true) === 'not-video' ? 'not-video' : undefined;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (auth === 'not checked') auth = `error: ${message}`;
+    else stderr = `error: ${message}`;
+    return undefined;
+  } finally {
+    console.warn(`[SocialVideo] FB missing-video check: ambiguous=${ambiguous} pathMatch=${pathMatch} authenticated=${safeLog(auth)} probe=${safeLog(stderr)}`);
+  }
 }
 
 export function facebookUnavailablePageReason(state: { title?: string; bodyHint?: string }): string | undefined {
@@ -356,7 +387,7 @@ async function probeHasAudio(filePath: string): Promise<boolean> {
   });
 }
 
-export async function downloadFacebookViaBrowser(url: string, outPath: string): Promise<{ sourceMuted: boolean }> {
+export async function downloadFacebookViaBrowser(url: string, outPath: string, missingVideoReason?: (ambiguous: boolean) => Promise<'not-video' | undefined>): Promise<{ sourceMuted: boolean }> {
   const browser = await getFacebookBrowser();
   const page = await browser.newPage();
   const detachJobSignal = bindPageToJob(page);
@@ -375,6 +406,7 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string): 
     });
     const targets = [url, fbCandidateUrl(url), url.replace('www.facebook.com', 'm.facebook.com')];
     let targetId: string | undefined;
+    let ambiguous = false;
     let domSrc: string | undefined;
     let driftedAwayFromTarget = false;
     for (const target of [...new Set(targets)]) {
@@ -384,7 +416,10 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string): 
         navigated = true;
       } catch { /* keep trying */ }
       if (!navigated) continue;
-      const resolvedId = resolveFacebookVideoId(page.url(), await page.content());
+      const resolution = facebookVideoResolution(page.url(), await page.content());
+      ambiguous ||= resolution.ambiguous;
+      if (ambiguous) break;
+      const resolvedId = resolution.id;
       if (resolvedId && !extractFacebookVideoId(page.url())) {
         // The post surface can gate playback even when its attached public reel is playable.
         targetId = resolvedId;
@@ -448,7 +483,11 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string): 
         throw new Error(`Facebook browser fallback: final page id=${finalId} does not match target id=${targetId} — refusing to upload unrelated content instead of guessing.`);
       }
     }
-    if (!targetId) throw new Error('Facebook source video ID could not be verified; refusing to guess');
+    if (!targetId) {
+      const reason = await missingVideoReason?.(ambiguous);
+      if (reason) throw new SocialVideoSkip(reason);
+      throw new Error('Facebook source video ID could not be verified; refusing to guess');
+    }
 
     // The Reels surface renders the target video PLUS the next-in-feed item's <video> element
     // simultaneously, and neither ever gets a fetchable currentSrc/src — so this fingerprint

@@ -6,14 +6,16 @@ import { tgBot } from '../telegram/bot.js';
 import { config } from '../config.js';
 import { cleanTemp, getVideoInfo } from './media.js';
 import { downloadSocialVideo, prepareTelegramVideoPaths, prepareZaloVideoPaths, formatSocialVideoCaption, createSocialVideoThumbnail } from './socialVideo.js';
-import { buildSocialVideoJobPartManifest, hasSocialVideoDeliveryReceipts, hasSocialVideoJobPartManifestMismatch, markSocialVideoJobPartDone, markSocialVideoJobSourcePartDone, setSocialVideoJobPartCounts, setSocialVideoJobPartManifests, skipSocialVideoJob, socialVideoJobPartClientId, type DurableSocialVideoJob } from './durableSocialVideoQueue.js';
+import { buildSocialVideoJobPartManifest, hasSocialVideoDeliveryReceipts, hasSocialVideoJobPartManifestMismatch, markSocialVideoJobPartDone, markSocialVideoJobSourcePartDone, setSocialVideoJobPartCounts, setSocialVideoJobPartManifests, setSocialVideoJobAudioTarget, skipSocialVideoJob, socialVideoJobPartClientId, type DurableSocialVideoJob } from './durableSocialVideoQueue.js';
 import { rememberSelfVideoCaption, rememberSelfVideoFallback, rememberSelfVideoMessage, rememberSelfVideoUrl } from './selfVideoCaption.js';
 import { sendZaloVideoWithClientId } from './zaloSendVideoWithClientId.js';
 import { claimSocialVideoRepost, getSocialVideoRepostReference, releaseSocialVideoRepost, saveSocialVideoRepostReference } from './socialVideoRepostIndex.js';
 import { assertJobActive } from './jobContext.js';
 import { positiveEnv } from './paths.js';
-import { listSocialVideoJobs } from './durableSocialVideoQueue.js';
+import { SocialVideoSkip } from './socialVideoClassification.js';
+import { getSocialVideoJob, listSocialVideoJobs } from './durableSocialVideoQueue.js';
 import { normalizeMessageId } from './messageId.js';
+import { normalizeSocialAudio, socialAudioTarget } from './audioLoudnorm.js';
 const productionDependencies = { downloadSocialVideo, prepareZaloVideoPaths, prepareTelegramVideoPaths, getVideoInfo, createSocialVideoThumbnail, telegram: tgBot.telegram, cleanTemp, sleep: (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)) };
 
 export function createSocialVideoWorker(dependencies = productionDependencies) {
@@ -54,14 +56,22 @@ export function createSocialVideoWorker(dependencies = productionDependencies) {
       const sleepSocialUpload = sleep;
       console.log(`[TG->Zalo][SocialVideo] Downloading ${job.label}: ${job.url}`);
       assertJobActive();
-      const downloaded = await downloadSocialVideo(job.url);
+      const hasReceipts = Object.keys(job.sentParts ?? {}).length > 0 || Object.keys(job.sourceSentParts ?? {}).length > 0;
+      const audioTarget = job.audioLoudnormTarget !== undefined ? job.audioLoudnormTarget : hasReceipts ? null : socialAudioTarget() ?? null;
+      if (job.audioLoudnormTarget === undefined) setSocialVideoJobAudioTarget(job.id, audioTarget);
+      const downloaded = await downloadSocialVideo(job.url, audioTarget !== null);
       assertJobActive();
       downloadedPaths.push(...downloaded.paths);
-      const preparedZaloPaths = await prepareZaloVideoPaths(downloaded.paths, downloaded.requireAudio);
-      const preparedTelegramPaths = await prepareTelegramVideoPaths(downloaded.paths, downloaded.requireAudio);
+      const normalizedPaths: string[] = [];
+      for (const inputPath of downloaded.paths) {
+        const normalized = audioTarget === null ? inputPath : await normalizeSocialAudio(inputPath, audioTarget);
+        normalizedPaths.push(normalized);
+        downloadedPaths.push(normalized);
+      }
+      const preparedZaloPaths = await prepareZaloVideoPaths(normalizedPaths, downloaded.requireAudio, audioTarget !== null);
+      const preparedTelegramPaths = await prepareTelegramVideoPaths(normalizedPaths, downloaded.requireAudio, audioTarget !== null);
       localPaths.push(...preparedZaloPaths);
       telegramPaths.push(...preparedTelegramPaths);
-      setSocialVideoJobPartCounts(job.id, preparedTelegramPaths.length, preparedZaloPaths.length);
       const telegramManifest = await buildSocialVideoJobPartManifest(preparedTelegramPaths);
       const zaloManifest = await buildSocialVideoJobPartManifest(preparedZaloPaths);
       // Link previews can expose two URLs for one video in the same source message.
@@ -86,6 +96,7 @@ export function createSocialVideoWorker(dependencies = productionDependencies) {
         ? hasSocialVideoJobPartManifestMismatch({ ...job, partManifest: job.zaloPartManifest }, zaloManifest)
         : hasSocialVideoJobPartManifestMismatch(job, zaloManifest);
       if ((telegramChanged && Object.keys(job.sentParts ?? {}).length) || (zaloChanged && Object.keys(job.sourceSentParts ?? {}).length)) throw new Error('Video manifest changed after delivery; receipts preserved, operator review required');
+      setSocialVideoJobPartCounts(job.id, preparedTelegramPaths.length, preparedZaloPaths.length);
       if (telegramChanged || zaloChanged) {
         console.warn(`[TG->Zalo][SocialVideo] Download changed for ${job.id}; resetting affected part progress telegram=${telegramChanged} zalo=${zaloChanged}`);
         setSocialVideoJobPartManifests(job.id, telegramManifest, zaloManifest, telegramChanged, zaloChanged);
@@ -243,6 +254,25 @@ export function createSocialVideoWorker(dependencies = productionDependencies) {
       }
       assertJobActive();
       return true;
+    } catch (err) {
+      if (!(err instanceof SocialVideoSkip)) throw err;
+      assertJobActive();
+      const sendNotice = !getSocialVideoJob(job.id)?.skipNoticeAt;
+      skipSocialVideoJob(job.id, err.reason, sendNotice);
+      if (sendNotice) {
+        const detail = err.reason === 'not-video' ? 'Link không phải video (bài ảnh/chữ)' : err.detail === 'reviewing' ? 'Video đang bị giữ lại kiểm duyệt' : err.detail === 'removed' ? 'Video đã bị gỡ hoặc để riêng tư' : 'Video không khả dụng';
+        const message = `ℹ️ ${detail}, bot không repost: ${job.url}`;
+        try {
+          if (job.source === 'zalo') {
+            sentMsgStore.markPendingSelf(job.zaloId, job.threadType as 0 | 1, message);
+            await currentApi().sendMessage({ msg: message }, job.zaloId, job.threadType);
+          } else {
+            await telegram.sendMessage(config.telegram.groupId, message, { message_thread_id: job.topicId });
+          }
+        } catch (noticeError) { console.warn('[SocialVideo] Skip notice failed:', noticeError); }
+      }
+      console.log(`[SocialVideo] Skipped job=${job.id} reason=${err.reason}`);
+      return false;
     } finally {
       if (shouldDeduplicate) releaseSocialVideoRepost(target, scope, job.canonicalKey);
       for (const localPath of new Set([...downloadedPaths, ...localPaths, ...telegramPaths])) await cleanTemp(localPath);

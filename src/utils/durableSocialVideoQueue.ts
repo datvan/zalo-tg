@@ -30,7 +30,8 @@ export interface DurableSocialVideoJob {
   lastError?: string;
   doneAt?: string;
   skippedAt?: string;
-  skipReason?: 'duplicate';
+  skipNoticeAt?: string;
+  skipReason?: 'duplicate' | 'not-video' | 'unavailable';
   retryHistory?: Array<{ at: string; reason: string; additionalAttempts: number }>;
   operatorHold?: { at: string; reason: string };
   mirrorSource?: boolean;
@@ -42,6 +43,7 @@ export interface DurableSocialVideoJob {
   partManifest?: Array<{ index: number; sizeBytes: number; sha256?: string }>;
   telegramPartManifest?: Array<{ index: number; sizeBytes: number; sha256?: string }>;
   zaloPartManifest?: Array<{ index: number; sizeBytes: number; sha256?: string }>;
+  audioLoudnormTarget?: number | null;
 }
 export interface CreateDurableSocialVideoJobInput {
   source: 'telegram' | 'zalo';
@@ -197,11 +199,11 @@ export function completeSocialVideoJob(id: string): DurableSocialVideoJob | unde
   return next;
 }
 
-export function skipSocialVideoJob(id: string, reason: 'duplicate' = 'duplicate'): DurableSocialVideoJob | undefined {
+export function skipSocialVideoJob(id: string, reason: NonNullable<DurableSocialVideoJob['skipReason']> = 'duplicate', notice = false): DurableSocialVideoJob | undefined {
   const job = getSocialVideoJob(id);
   if (!job || job.status === 'done' || job.status === 'failed' || job.status === 'skipped') return job;
   const now = new Date().toISOString();
-  const next = { ...job, status: 'skipped' as const, skippedAt: now, skipReason: reason, updatedAt: now, lastError: undefined };
+  const next = { ...job, status: 'skipped' as const, skippedAt: now, skipReason: reason, ...(notice && !job.skipNoticeAt ? { skipNoticeAt: now } : {}), updatedAt: now, lastError: undefined };
   writeJob(next);
   return next;
 }
@@ -273,6 +275,14 @@ export function setSocialVideoJobPartCounts(id: string, telegramPartCount: numbe
   const job = getSocialVideoJob(id);
   if (!job || job.status === 'done' || job.status === 'failed' || job.status === 'skipped') return job;
   const next = { ...job, telegramPartCount, sourcePartCount, updatedAt: new Date().toISOString() };
+  writeJob(next);
+  return next;
+}
+
+export function setSocialVideoJobAudioTarget(id: string, target: number | null): DurableSocialVideoJob | undefined {
+  const job = getSocialVideoJob(id);
+  if (!job || job.status === 'done' || job.status === 'failed' || job.status === 'skipped') return job;
+  const next = { ...job, audioLoudnormTarget: target, updatedAt: new Date().toISOString() };
   writeJob(next);
   return next;
 }

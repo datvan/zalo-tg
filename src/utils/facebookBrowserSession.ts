@@ -4,6 +4,7 @@ import puppeteer, { type Browser, type Cookie } from 'puppeteer';
 import { markHealth } from '../health.js';
 import { dataPath, positiveEnv } from './paths.js';
 import { readJson, writeJson } from './atomicJson.js';
+import { sessionCheckErrors } from './sessionCheckErrors.js';
 
 /**
  * Persistent Chrome profile that carries a real, logged-in Facebook session on disk — replaces
@@ -130,6 +131,7 @@ export function startFacebookSessionWatchdog(onSessionDead: (reason: string) => 
   const persistAlerts = () => writeJson(alertPath, { lastAlertAt, lastExpiryAlertAt });
   let stopped = false;
   let running = false;
+  const checkErrors = sessionCheckErrors('Facebook', onSessionDead);
   const run = async () => {
     if (stopped || running) return;
     running = true;
@@ -137,28 +139,31 @@ export function startFacebookSessionWatchdog(onSessionDead: (reason: string) => 
       const result = await checkFacebookSessionAlive();
       if (stopped) return;
       markHealth({ fbSessionStatus: result.status });
+      if (result.status === 'unknown') { await checkErrors.fail().catch(e => console.warn('[FacebookSession] alert failed:', e)); return; }
       if (result.alive) {
         if (!await refreshFacebookCookiesFile()) throw new Error('Facebook cookie export refused: login cookies missing');
+        checkErrors.reset();
         markHealth({ fbSessionOk: true, fbSessionCheckedAt: new Date().toISOString(), fbSessionError: undefined, fbSessionExpiresAt: result.expiresAt });
         const now = Date.now();
         const remaining = result.expiresAt ? Date.parse(result.expiresAt) - now : Infinity;
         if (onSessionExpiring && result.expiresAt && remaining > 0 && remaining < EXPIRY_WARNING_MS && now - lastExpiryAlertAt > ALERT_COOLDOWN_MS) {
-          await onSessionExpiring(result.expiresAt);
-          lastExpiryAlertAt = now; persistAlerts();
+          try { await onSessionExpiring(result.expiresAt); lastExpiryAlertAt = now; persistAlerts(); }
+          catch (e) { console.warn('[FacebookSession] alert failed:', e); }
         }
         return;
       }
       markHealth({ fbSessionOk: false, fbSessionCheckedAt: new Date().toISOString(), fbSessionError: result.reason });
-      if (result.status === 'unknown') return;
+      checkErrors.reset();
       console.warn(`[FacebookSession] session dead: ${result.reason}`);
       const now = Date.now();
       if (now - lastAlertAt > ALERT_COOLDOWN_MS) {
-        await onSessionDead(result.reason ?? 'unknown');
-        lastAlertAt = now; persistAlerts();
+        try { await onSessionDead(result.reason ?? 'unknown'); lastAlertAt = now; persistAlerts(); }
+        catch (e) { console.warn('[FacebookSession] alert failed:', e); }
       }
     } catch (err) {
       markHealth({ fbSessionOk: false, fbSessionCheckedAt: new Date().toISOString(), fbSessionError: err instanceof Error ? err.message : String(err) });
       console.warn('[FacebookSession] check/export failed:', err);
+      if (!stopped) await checkErrors.fail().catch(e => console.warn('[FacebookSession] alert failed:', e));
     } finally { running = false; }
   };
   void run();

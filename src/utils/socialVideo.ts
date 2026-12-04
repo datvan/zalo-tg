@@ -10,9 +10,10 @@ import { markError, markHealth } from '../health.js';
 import { fetchText, downloadBinary } from './tiktokWebFallback.js';
 import { downloadTikTokViaBrowser } from './tiktokBrowserFallback.js';
 import { downloadThreadsViaBrowser } from './threadsBrowserFallback.js';
-import { downloadFacebookViaBrowser } from './facebookBrowserFallback.js';
-import { FB_NETSCAPE_COOKIES_PATH } from './facebookBrowserSession.js';
+import { downloadFacebookViaBrowser, facebookMissingVideoReason } from './facebookBrowserFallback.js';
+import { FB_NETSCAPE_COOKIES_PATH, checkFacebookSessionAlive, refreshFacebookCookiesFile } from './facebookBrowserSession.js';
 import { ytDlpBinPath } from './ytDlpMaintenance.js';
+import { classifyTikTokData, tikTokSkipDetail, SocialVideoSkip } from './socialVideoClassification.js';
 
 const TMP_DIR = process.env.TMP || process.env.TEMP || '/tmp';
 const ZALO_MAX_BYTES = positiveEnv('ZALO_VIDEO_MAX_BYTES', 90 * 1024 * 1024);
@@ -28,15 +29,15 @@ export function zaloPartCountForSize(size: number): number {
   return size <= ZALO_MAX_BYTES ? 1 : Math.ceil(size / ZALO_TARGET_SEGMENT_BYTES);
 }
 
-export async function prepareTelegramVideoPaths(paths: string[], requireAudio = true): Promise<string[]> {
-  return prepareVideoPaths(paths, TELEGRAM_MAX_BYTES, TELEGRAM_TARGET_SEGMENT_BYTES, 'Telegram', requireAudio);
+export async function prepareTelegramVideoPaths(paths: string[], requireAudio = true, skipAudioBoost?: boolean): Promise<string[]> {
+  return prepareVideoPaths(paths, TELEGRAM_MAX_BYTES, TELEGRAM_TARGET_SEGMENT_BYTES, 'Telegram', requireAudio, skipAudioBoost);
 }
 
-export async function prepareZaloVideoPaths(paths: string[], requireAudio = true): Promise<string[]> {
-  return prepareVideoPaths(paths, ZALO_MAX_BYTES, ZALO_TARGET_SEGMENT_BYTES, 'Zalo', requireAudio);
+export async function prepareZaloVideoPaths(paths: string[], requireAudio = true, skipAudioBoost?: boolean): Promise<string[]> {
+  return prepareVideoPaths(paths, ZALO_MAX_BYTES, ZALO_TARGET_SEGMENT_BYTES, 'Zalo', requireAudio, skipAudioBoost);
 }
 
-async function prepareVideoPaths(paths: string[], maxBytes: number, targetBytes: number, label: string, requireAudio: boolean): Promise<string[]> {
+async function prepareVideoPaths(paths: string[], maxBytes: number, targetBytes: number, label: string, requireAudio: boolean, skipAudioBoost?: boolean): Promise<string[]> {
   const prepared: string[] = [];
   const generated = new Set<string>();
   try {
@@ -47,7 +48,7 @@ async function prepareVideoPaths(paths: string[], maxBytes: number, targetBytes:
         continue;
       }
       const probe = await probeMedia(inputPath);
-      const parts = await splitVideoBySize(inputPath, probe, Math.ceil(size / targetBytes), maxBytes, label, requireAudio);
+      const parts = await splitVideoBySize(inputPath, probe, Math.ceil(size / targetBytes), maxBytes, label, requireAudio, skipAudioBoost);
       for (const part of parts) generated.add(part);
       prepared.push(...parts);
     }
@@ -351,7 +352,7 @@ function isSilentUploadAllowed(url: string): boolean {
   return allowed.includes(canonicalSocialVideoKey(url));
 }
 
-async function normalizeForZalo(inputPath: string, suffix = '', allowSilent = false): Promise<H265EncodeResult> {
+async function normalizeForZalo(inputPath: string, suffix = '', allowSilent = false, skipAudioBoost?: boolean): Promise<H265EncodeResult> {
   const probe = await probeMedia(inputPath);
   if (!probe.audio && !allowSilent) throw new AudioRequiredError(inputPath);
   return encodeH265(inputPath, {
@@ -360,6 +361,7 @@ async function normalizeForZalo(inputPath: string, suffix = '', allowSilent = fa
     requireAudio: !allowSilent,
     probe,
     allowSourceFallback: true,
+    skipAudioBoost,
   });
 }
 
@@ -381,7 +383,7 @@ export async function createSocialVideoThumbnail(inputPath: string): Promise<str
   return outputPath;
 }
 
-async function normalizeSegmentForZalo(inputPath: string, probe: MediaProbe, start: number, duration: number, idx: number, maxBytes: number, requireAudio: boolean): Promise<string> {
+async function normalizeSegmentForZalo(inputPath: string, probe: MediaProbe, start: number, duration: number, idx: number, maxBytes: number, requireAudio: boolean, skipAudioBoost?: boolean): Promise<string> {
   const result = await encodeH265(inputPath, {
     prefix: `social_zalo_part${idx}`,
     purpose: 'social-segment',
@@ -390,6 +392,7 @@ async function normalizeSegmentForZalo(inputPath: string, probe: MediaProbe, sta
     startSeconds: start,
     durationSeconds: duration,
     maxOutputBytes: maxBytes,
+    skipAudioBoost,
   });
   if (result.kind !== 'encoded') throw new Error(`Segment encoding returned unexpected result: ${result.kind}`);
   return result.path;
@@ -402,6 +405,7 @@ async function splitVideoBySize(
   maxBytes: number,
   label: string,
   requireAudio: boolean,
+  skipAudioBoost?: boolean,
 ): Promise<string[]> {
   let parts = Math.max(2, initialParts);
   for (let attempt = 0; attempt < 8; attempt++) {
@@ -412,7 +416,7 @@ async function splitVideoBySize(
       for (let i = 0; i < parts; i++) {
         const start = i * segmentDuration;
         if (start >= probe.durationSeconds) break;
-        const out = await normalizeSegmentForZalo(inputPath, probe, start, Math.min(segmentDuration, probe.durationSeconds - start), attempt * parts + i + 1, maxBytes, requireAudio);
+        const out = await normalizeSegmentForZalo(inputPath, probe, start, Math.min(segmentDuration, probe.durationSeconds - start), attempt * parts + i + 1, maxBytes, requireAudio, skipAudioBoost);
         const size = statSync(out).size;
         largestSize = Math.max(largestSize, size);
         outputs.push(out);
@@ -647,7 +651,7 @@ function metaFromInfoJson(data: Record<string, unknown>, platform: string): Soci
   };
 }
 
-export async function downloadSocialVideo(url: string): Promise<SocialVideoDownloadResult> {
+export async function downloadSocialVideo(url: string, skipAudioBoost?: boolean): Promise<SocialVideoDownloadResult> {
   mkdirSync(TMP_DIR, { recursive: true });
   const jobId = Date.now();
   const outBase = `social_${jobId}`;
@@ -717,7 +721,16 @@ export async function downloadSocialVideo(url: string): Promise<SocialVideoDownl
     const fallbackPath = path.join(TMP_DIR, `${outBase}.mp4`);
     if (isFacebook) {
       console.warn('[SocialVideo] Facebook requires source-verified browser download');
-      const facebookResult = await downloadFacebookViaBrowser(url, fallbackPath);
+      const facebookResult = await downloadFacebookViaBrowser(url, fallbackPath, ambiguous => facebookMissingVideoReason(url, ambiguous,
+        async () => (await checkFacebookSessionAlive()).alive && await refreshFacebookCookiesFile(),
+        () => new Promise<string>((resolve, reject) => {
+          const p = spawn(command, [...argsPrefix, ...getYtDlpCookiesArgs(url), '--no-playlist', '--skip-download', '--dump-single-json', url], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+          let stderr = '';
+          p.stderr.on('data', d => { stderr += String(d); });
+          p.on('close', code => resolve(code === 0 ? '' : stderr));
+          p.on('error', reject);
+        }),
+      ));
       facebookSourceMuted = facebookResult.sourceMuted;
       if (facebookSourceMuted) console.warn('[SocialVideo] Facebook confirmed muted source; allowing verified video without audio');
     } else if (isThreads) {
@@ -725,6 +738,14 @@ export async function downloadSocialVideo(url: string): Promise<SocialVideoDownl
       await downloadThreadsViaBrowser(url, fallbackPath);
     } else {
       if (!/tiktok\.com/i.test(url)) throw downloadErr;
+      try {
+        const data = await fetchText(url);
+        const reason = classifyTikTokData(data);
+        if (reason) throw new SocialVideoSkip(reason, tikTokSkipDetail(data));
+      } catch (err) {
+        if (err instanceof SocialVideoSkip) throw err;
+        assertJobActive();
+      }
       console.warn(`[SocialVideo] TikTok yt-dlp failed (${String(downloadErr).slice(0, 240)}); continuing to TikTok fallback chain`);
       try {
         await downloadTikTokViaBrowser(url, fallbackPath);
@@ -733,6 +754,7 @@ export async function downloadSocialVideo(url: string): Promise<SocialVideoDownl
         console.log(`[SocialVideo][Download] initialBrowserFallback=${fallbackPath} video=${hasVideo} audio=${hasAudio}`);
         if (hasVideo && hasAudio) rawPath = fallbackPath;
       } catch (err) {
+        if (err instanceof SocialVideoSkip) throw err;
         console.warn('[SocialVideo] initial TikTok browser fallback failed:', err);
       }
     }
@@ -793,6 +815,7 @@ export async function downloadSocialVideo(url: string): Promise<SocialVideoDownl
       console.log(`[SocialVideo][Download] browserFallback=${fallbackPath} video=${hasVideo} audio=${hasAudio}`);
       if (hasVideo && hasAudio) rawPath = fallbackPath;
     } catch (err) {
+      if (err instanceof SocialVideoSkip) throw err;
       console.warn('[SocialVideo] TikTok browser fallback failed:', err);
     }
   }
@@ -846,7 +869,7 @@ export async function downloadSocialVideo(url: string): Promise<SocialVideoDownl
   let returnedSourcePath: string | undefined;
   try {
     console.log(`[SocialVideo][Normalize] start raw=${rawPath}${allowSilent ? ' (silent upload allowed)' : ''}`);
-    const normalized = await normalizeForZalo(rawPath, '', allowSilent);
+    const normalized = await normalizeForZalo(rawPath, '', allowSilent, skipAudioBoost);
     outPath = normalized.path;
     if (normalized.kind !== 'encoded') returnedSourcePath = normalized.path;
     console.log(`[SocialVideo][Normalize] OK out=${outPath} size=${statSync(outPath).size}`);

@@ -39,13 +39,19 @@ try {
       },
     });
   }
+  process.env.AUDIO_LOUDNORM_ENABLED = 'false';
   const result = await encode();
   assert.equal(result.kind, 'encoded');
   assert.equal(result.audio.kind, 'boost');
   assert.equal(result.outputSizeBytes, 1_050_000);
+  process.env.AUDIO_LOUDNORM_ENABLED = 'true';
+  const normalizedResult = await encode();
+  assert.equal(normalizedResult.audio.kind, 'none');
+  process.env.AUDIO_LOUDNORM_ENABLED = 'false';
   await assert.rejects(() => encode({ maxOutputBytes: 1_000_000 }), VideoOversizeError);
   await assert.rejects(() => encode({ purpose: 'social-segment', durationSeconds: 5 }), SegmentOversizeError);
   console.log('h265 audio budget checks passed');
 } finally {
+  delete process.env.AUDIO_LOUDNORM_ENABLED;
   rmSync(dir, { recursive: true, force: true });
 }

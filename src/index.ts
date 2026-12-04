@@ -8,6 +8,7 @@ import { setupTelegramHandler } from './telegram/handler.js';
 import { config } from './config.js';
 import { getHealth, markError, markHealth, startHealth } from './health.js';
 import { startFacebookSessionWatchdog, closeFacebookBrowser } from './utils/facebookBrowserSession.js';
+import { startTikTokSessionWatchdog, closeTikTokBrowser } from './utils/tiktokBrowserSession.js';
 import { launchWithRetry, registerShutdownHandler, requestShutdown } from './lifecycle.js';
 import { startSocialVideoMonitor, stopSocialVideoQueue } from './utils/socialVideo.js';
 import { startYtDlpWatchdog } from './utils/ytDlpMaintenance.js';
@@ -303,7 +304,7 @@ async function main(): Promise<void> {
       return tgBot.telegram
         .sendMessage(
           config.telegram.groupId,
-          `⚠️ Facebook session hỏng, video Facebook sẽ fail cho đến khi login lại.\nChạy: <code>node scripts/login-facebook-profile.mjs</code>\n<code>${escapeHtml(reason)}</code>`,
+          `⚠️ Kiểm tra phiên Facebook: <code>${escapeHtml(reason)}</code>\nĐăng nhập lại nếu cần: <code>node scripts/login-facebook-profile.mjs</code>`,
           { parse_mode: 'HTML' },
         );
     }, (expiresAt) => {
@@ -315,6 +316,16 @@ async function main(): Promise<void> {
           { parse_mode: 'HTML' },
         );
     }));
+
+    disposers.push(startTikTokSessionWatchdog((reason) => tgBot.telegram.sendMessage(
+      config.telegram.groupId,
+      `⚠️ Kiểm tra phiên TikTok: <code>${escapeHtml(reason)}</code>\nĐăng nhập lại nếu cần: <code>node scripts/login-tiktok-profile.mjs</code>`,
+      { parse_mode: 'HTML' },
+    ), (expiresAt) => tgBot.telegram.sendMessage(
+      config.telegram.groupId,
+      `⚠️ Cookie đăng nhập TikTok còn dưới 24 giờ: ${escapeHtml(new Date(expiresAt).toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' }))} (giờ Việt Nam).`,
+      { parse_mode: 'HTML' },
+    )));
 
     disposers.push(startYtDlpWatchdog((reason) => {
       tgBot.telegram
@@ -339,6 +350,7 @@ async function main(): Promise<void> {
       for (const dispose of disposers) dispose();
       await stopSocialVideoQueue();
       await closeFacebookBrowser();
+      await closeTikTokBrowser();
     } finally {
       clearTimeout(deadline);
       process.exit(exitCode);
