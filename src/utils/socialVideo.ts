@@ -793,9 +793,10 @@ export async function downloadSocialVideo(url: string, skipAudioBoost?: boolean)
   if (!rawPath) for (const candidate of sortedMediaCandidates) {
     const hasVideo = await hasVideoStream(candidate);
     const hasAudio = await hasAudioStream(candidate);
-    console.log(`[SocialVideo][Download] fallback candidate=${candidate} video=${hasVideo} audio=${hasAudio}${allowSilent ? ' (silent upload allowed)' : ''}`);
-    if (hasVideo && (hasAudio || allowSilent || candidate === threadsSilentPath)) {
-      if (candidate === threadsSilentPath) allowSilent = true;
+    const candidateSilent = allowSilent || candidate === threadsSilentPath;
+    console.log(`[SocialVideo][Download] fallback candidate=${candidate} video=${hasVideo} audio=${hasAudio}${candidateSilent ? ' (silent upload allowed)' : ''}`);
+    if (hasVideo && (hasAudio || candidateSilent)) {
+      allowSilent = candidateSilent;
       rawPath = candidate;
       break;
     }
