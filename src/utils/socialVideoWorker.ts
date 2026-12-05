@@ -5,7 +5,7 @@ import { sentMsgStore } from '../store.js';
 import { tgBot } from '../telegram/bot.js';
 import { config } from '../config.js';
 import { cleanTemp, getVideoInfo } from './media.js';
-import { downloadSocialVideo, prepareTelegramVideoPaths, prepareZaloVideoPaths, formatSocialVideoCaption, createSocialVideoThumbnail } from './socialVideo.js';
+import { extractSocialVideoUrls, downloadSocialVideo, prepareTelegramVideoPaths, prepareZaloVideoPaths, formatSocialVideoCaption, createSocialVideoThumbnail } from './socialVideo.js';
 import { buildSocialVideoJobPartManifest, hasSocialVideoDeliveryReceipts, hasSocialVideoJobPartManifestMismatch, markSocialVideoJobPartDone, markSocialVideoJobSourcePartDone, setSocialVideoJobPartCounts, setSocialVideoJobPartManifests, setSocialVideoJobAudioTarget, skipSocialVideoJob, socialVideoJobPartClientId, type DurableSocialVideoJob } from './durableSocialVideoQueue.js';
 import { rememberSelfVideoCaption, rememberSelfVideoFallback, rememberSelfVideoMessage, rememberSelfVideoUrl } from './selfVideoCaption.js';
 import { sendZaloVideoWithClientId } from './zaloSendVideoWithClientId.js';
@@ -59,7 +59,28 @@ export function createSocialVideoWorker(dependencies = productionDependencies) {
       const hasReceipts = Object.keys(job.sentParts ?? {}).length > 0 || Object.keys(job.sourceSentParts ?? {}).length > 0;
       const audioTarget = job.audioLoudnormTarget !== undefined ? job.audioLoudnormTarget : hasReceipts ? null : socialAudioTarget() ?? null;
       if (job.audioLoudnormTarget === undefined) setSocialVideoJobAudioTarget(job.id, audioTarget);
-      const downloaded = await downloadSocialVideo(job.url, audioTarget !== null);
+      let downloadUrl = job.url;
+      try {
+        const card = JSON.parse(job.text);
+        if (card && !Array.isArray(card) && card.action === 'recommened.link' && (job.url === card.title || job.url === card.href)) {
+          const title = new URL(card.title);
+          const href = new URL(card.href);
+          const productId = href.pathname.match(/^\/view\/product\/(\d+)\/?$/i)?.[1];
+          const params = href.searchParams.getAll('ec_search_share_params');
+          const meta = params.length === 1 ? JSON.parse(params[0]) : null;
+          const urls = extractSocialVideoUrls(job.text);
+          if (/^https?:$/.test(title.protocol) && /^(vt|vm)\.tiktok\.com$/i.test(title.hostname)
+            && !title.username && !title.password && !title.port
+            && /^\/[^/]+\/?$/.test(title.pathname) && !title.search && !title.hash
+            && /^https?:$/.test(href.protocol) && /^(www\.|m\.)?tiktok\.com$/i.test(href.hostname)
+            && !href.username && !href.password && !href.port
+            && productId && meta?.product_id === productId && meta.token_type === 'video'
+            && typeof meta.group_id === 'string' && /^\d+$/.test(meta.group_id) && meta.group_id !== productId
+            && urls.length === 1 && urls[0] === `https://www.tiktok.com/@_/video/${meta.group_id}`) downloadUrl = urls[0];
+        }
+      } catch { /* Keep the original URL for non-preview text. */ }
+      const downloaded = await downloadSocialVideo(downloadUrl, audioTarget !== null);
+      if (downloadUrl !== job.url) downloaded.meta.sourceUrl = job.url;
       assertJobActive();
       downloadedPaths.push(...downloaded.paths);
       const normalizedPaths: string[] = [];
