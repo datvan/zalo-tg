@@ -82,6 +82,8 @@ assert.equal(threadsFallback.selectThreadsTargetVideo([
 const puppeteer = (await import('puppeteer')).default;
 const originalLaunch = puppeteer.launch;
 const originalFetch = globalThis.fetch;
+const ownVideo = { pk: '4043008343554473511', id: '4043008343554473511_1', code: 'Dbt7f55kwAc', media_type: 2, video_versions: [{ url: 'https://fixture.invalid/target.mp4' }], has_audio: false, text_post_app_info: { is_reply: true, share_info: { quoted_post: null, reposted_post: null } } };
+const hydration = media => [JSON.stringify({ data: { containing_thread: { thread_items: [{ post: media }] } } })];
 const threadsOutput = path.join(process.env.DATA_DIR, 'threads-session-fixture.mp4');
 let threadsBrowserClosed = false;
 puppeteer.launch = async options => {
@@ -89,15 +91,16 @@ puppeteer.launch = async options => {
   assert.ok(options.args.includes('--restore-last-session'));
   return {
     newPage: async () => ({
-      setUserAgent: async () => {}, setViewport: async () => {}, on() {}, goto: async () => {},
-      evaluate: async () => [{ src: 'https://fixture.invalid/target.mp4', top: 20, left: 0, width: 240, height: 430, viewportHeight: 844 }],
+      setUserAgent: async () => {}, setViewport: async () => {}, on() {}, goto: async () => {}, url: () => threadsUrl,
+      evaluate: async fn => fn.toString().includes('application/json') ? hydration(ownVideo) : [{ src: 'https://fixture.invalid/target.mp4', top: 20, left: 0, width: 240, height: 430, viewportHeight: 844 }],
     }),
     close: async () => { threadsBrowserClosed = true; },
   };
 };
 globalThis.fetch = async () => new Response('target-video');
 try {
-  await threadsFallback.downloadThreadsViaBrowser(threadsUrl, threadsOutput);
+  const result = await threadsFallback.downloadThreadsViaBrowser(threadsUrl, threadsOutput);
+  assert.equal(result?.sourceAudio, false);
   assert.equal(readFileSync(threadsOutput, 'utf8'), 'target-video');
   assert.equal(threadsBrowserClosed, true);
 } finally {
@@ -105,6 +108,16 @@ try {
   globalThis.fetch = originalFetch;
   rmSync(threadsOutput, { force: true });
 }
+
+assert.equal(threadsFallback.threadsSourceAudio(hydration(ownVideo), threadsUrlForFixture(), ownVideo.video_versions[0].url), false);
+function threadsUrlForFixture() { return 'https://www.threads.com/@creator/post/Dbt7f55kwAc'; }
+assert.equal(threadsFallback.threadsSourceAudio(hydration({ ...ownVideo, has_audio: true }), threadsUrlForFixture(), ownVideo.video_versions[0].url), true);
+assert.equal(threadsFallback.threadsSourceAudio(hydration({ ...ownVideo, has_audio: undefined }), threadsUrlForFixture(), ownVideo.video_versions[0].url), undefined);
+assert.equal(threadsFallback.threadsSourceAudio(hydration({ ...ownVideo, code: 'neighbor' }), threadsUrlForFixture(), ownVideo.video_versions[0].url), undefined);
+assert.equal(threadsFallback.threadsSourceAudio(hydration({ ...ownVideo, video_versions: [], text_post_app_info: { share_info: { quoted_post: ownVideo } } }), threadsUrlForFixture(), ownVideo.video_versions[0].url), undefined);
+assert.equal(threadsFallback.threadsSourceAudio(hydration(ownVideo), threadsUrlForFixture(), 'https://fixture.invalid/other.mp4'), undefined);
+assert.equal(threadsFallback.threadsSourceAudio(hydration({ ...ownVideo, text_post_app_info: { share_info: { reposted_post: { id: 'other' } } } }), threadsUrlForFixture(), ownVideo.video_versions[0].url), undefined);
+assert.equal(threadsFallback.threadsSourceAudio([...hydration(ownVideo), ...hydration({ ...ownVideo, has_audio: true })], threadsUrlForFixture(), ownVideo.video_versions[0].url), undefined);
 
 const caption = socialVideo.formatSocialVideoCaption({
   platform: 'Facebook Reels',
