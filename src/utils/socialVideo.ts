@@ -704,6 +704,7 @@ export async function downloadSocialVideo(url: string, skipAudioBoost?: boolean)
 
   let rawPath: string | undefined;
   let facebookSourceMuted = false;
+  let threadsSilentPath: string | undefined;
   let downloadErr: unknown;
   let ytdlpHadUsableAv = false;
   const rounds = /tiktok\.com/i.test(url) ? 4 : 1;
@@ -732,7 +733,7 @@ export async function downloadSocialVideo(url: string, skipAudioBoost?: boolean)
       }
     }
   }
-  if ((downloadErr || isFacebook) && !rawPath) {
+  if ((downloadErr || isFacebook || isThreads) && !rawPath) {
     const fallbackPath = path.join(TMP_DIR, `${outBase}.mp4`);
     if (isFacebook) {
       console.warn('[SocialVideo] Facebook requires source-verified browser download');
@@ -750,7 +751,14 @@ export async function downloadSocialVideo(url: string, skipAudioBoost?: boolean)
       if (facebookSourceMuted) console.warn('[SocialVideo] Facebook confirmed muted source; allowing verified video without audio');
     } else if (isThreads) {
       console.warn('[SocialVideo] Threads yt-dlp unsupported/failed; retrying browser MP4 fallback');
-      await downloadThreadsViaBrowser(url, fallbackPath);
+      try {
+        const threadsResult = await downloadThreadsViaBrowser(url, fallbackPath);
+        if (threadsResult.sourceAudio === false) threadsSilentPath = fallbackPath;
+      } catch (err) {
+        await cleanTemp(fallbackPath);
+        assertJobActive();
+        console.warn('[SocialVideo] Threads browser fallback failed:', err);
+      }
     } else {
       if (!/tiktok\.com/i.test(url)) throw downloadErr;
       try {
@@ -781,12 +789,14 @@ export async function downloadSocialVideo(url: string, skipAudioBoost?: boolean)
   const mediaCandidates = candidates.filter(name => !name.endsWith('.info.json'));
   const infoPath = candidates.find(name => name.endsWith('.info.json'));
   const sortedMediaCandidates = mediaCandidates.sort((a, b) => statSync(b).size - statSync(a).size);
-  const allowSilent = facebookSourceMuted || isSilentUploadAllowed(url);
+  let allowSilent = facebookSourceMuted || isSilentUploadAllowed(url);
   if (!rawPath) for (const candidate of sortedMediaCandidates) {
     const hasVideo = await hasVideoStream(candidate);
     const hasAudio = await hasAudioStream(candidate);
-    console.log(`[SocialVideo][Download] fallback candidate=${candidate} video=${hasVideo} audio=${hasAudio}${allowSilent ? ' (silent upload allowed)' : ''}`);
-    if (hasVideo && (hasAudio || allowSilent)) {
+    const candidateSilent = allowSilent || candidate === threadsSilentPath;
+    console.log(`[SocialVideo][Download] fallback candidate=${candidate} video=${hasVideo} audio=${hasAudio}${candidateSilent ? ' (silent upload allowed)' : ''}`);
+    if (hasVideo && (hasAudio || candidateSilent)) {
+      allowSilent = candidateSilent;
       rawPath = candidate;
       break;
     }
@@ -845,6 +855,7 @@ export async function downloadSocialVideo(url: string, skipAudioBoost?: boolean)
       console.log(`[SocialVideo][Download] snapSaveThreads=${snapSavePath} video=${hasVideo} audio=${hasAudio}`);
       if (hasVideo && hasAudio) rawPath = snapSavePath;
     } catch (err) {
+      await cleanTemp(snapSavePath);
       console.warn('[SocialVideo] SnapSave Threads fallback failed:', err);
     }
   }
@@ -864,7 +875,10 @@ export async function downloadSocialVideo(url: string, skipAudioBoost?: boolean)
     }
   }
 
-  if (!rawPath) throw new Error(`yt-dlp/direct/browser did not create audio+video output for ${outBase}; refusing silent upload`);
+  if (!rawPath) {
+    for (const candidate of candidates) await cleanTemp(candidate);
+    throw new Error(`yt-dlp/direct/browser did not create audio+video output for ${outBase}; refusing silent upload`);
+  }
 
   let meta: SocialVideoMeta | undefined;
   if (infoPath) {
