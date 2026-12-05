@@ -207,3 +207,112 @@ test('operator-held jobs preserve receipts and never enter restart replay', () =
   const doneBeforeHold = queue.getSocialVideoJob(completed.id);
   assert.deepEqual(queue.holdSocialVideoJob(completed.id, 'Reconciliation finished'), doneBeforeHold);
 });
+
+
+test('worker selects only the associated structured TikTok video preview', async () => {
+  const short = 'https://vt.tiktok.com/fixture/';
+  const canonical = 'https://www.tiktok.com/@_/video/222';
+  const product = new URL('https://www.tiktok.com/view/product/111');
+  const meta = { product_id: '111', group_id: '222', token_type: 'video', enter_from: 'feed' };
+  product.searchParams.set('ec_search_share_params', JSON.stringify(meta));
+  const card = { action: 'recommened.link', title: short, href: product.href };
+  const cases: Array<[string, string, string]> = [
+    [short, JSON.stringify(card), canonical],
+    [product.href, JSON.stringify(card), canonical],
+    [canonical, JSON.stringify(card), canonical],
+    ['https://vt.tiktok.com/other/', JSON.stringify(card), 'https://vt.tiktok.com/other/'],
+    [short, `plain ${short} ${canonical}`, short],
+    [short, JSON.stringify([card, { ...card, href: product.href.replace('222', '333') }]), short],
+    [short, JSON.stringify({ ...card, action: 'other' }), short],
+    [short, JSON.stringify({ ...card, href: 'https://www.tiktok.com/view/product/111?ec_search_share_params=bad' }), short],
+    [short, JSON.stringify({ ...card, href: product.href.replace('%22video%22', '%22product_card%22') }), short],
+    [short, JSON.stringify({ ...card, description: 'https://www.tiktok.com/@other/video/333' }), short],
+  ];
+  for (const field of ['title', 'href'] as const) {
+    for (const authority of ['user@', ':password@', ':444']) {
+      const invalid = authority === ':444'
+        ? card[field].replace('.com/', '.com:444/')
+        : card[field].replace('://', `://${authority}`);
+      cases.push([invalid, JSON.stringify({ ...card, [field]: invalid }), invalid]);
+      const other = field === 'title' ? card.href : card.title;
+      cases.push([other, JSON.stringify({ ...card, [field]: invalid }), other]);
+    }
+  }
+  for (const [protocol, port] of [['http', '80'], ['https', '443']]) {
+    const title = short.replace('https://', `${protocol}://`).replace('.com/', `.com:${port}/`);
+    const href = product.href.replace('https://', `${protocol}://`).replace('.com/', `.com:${port}/`);
+    cases.push([title, JSON.stringify({ ...card, title, href }), canonical]);
+    cases.push([href, JSON.stringify({ ...card, title, href }), canonical]);
+  }
+  for (const [index, [url, text, expected]] of cases.entries()) {
+    let actual = '';
+    const worker = createSocialVideoWorker({ downloadSocialVideo: async (value: string) => { actual = value; throw new Error('download observed'); } } as any);
+    const job = queue.createDurableSocialVideoJob({ source: 'zalo', target: 'telegram', sourceMessageId: `select-${index}`, topicId: 1, text, url, zaloId: 'fixture', threadType: 1, mirrorSource: true });
+    await assert.rejects(worker({} as any, queue.beginSocialVideoJob(job.id)!), /download observed/);
+    assert.equal(actual, expected, text);
+  }
+});
+
+test('preview URL selection preserves completed receipts and rejects changed partial manifests', async () => {
+  const short = 'https://vt.tiktok.com/receipts/';
+  const href = new URL('https://www.tiktok.com/view/product/111');
+  href.searchParams.set('ec_search_share_params', JSON.stringify({ product_id: '111', group_id: '222', token_type: 'video', enter_from: 'feed' }));
+  const text = JSON.stringify({ action: 'recommened.link', title: short, href: href.href });
+  const create = (id: string) => queue.createDurableSocialVideoJob({ source: 'zalo', target: 'telegram', sourceMessageId: id, topicId: 1, text, url: short, zaloId: 'fixture', threadType: 1, mirrorSource: true });
+  const file = path.join(root, 'preview-changed.mp4');
+  writeFileSync(file, 'new content');
+  let downloads = 0, sends = 0;
+  const worker = createSocialVideoWorker({
+    downloadSocialVideo: async () => { downloads++; return { paths: [file], meta: { platform: 'Fixture' }, requireAudio: false }; },
+    prepareTelegramVideoPaths: async () => [file], prepareZaloVideoPaths: async () => [file],
+    cleanTemp: async () => {}, sleep: async () => {}, telegram: { sendVideo: async () => { sends++; } } as any,
+    getVideoInfo: async () => ({ durationMs: 1000, width: 720, height: 1280 }), createSocialVideoThumbnail: async () => file,
+  });
+  const complete = create('preview-complete');
+  queue.beginSocialVideoJob(complete.id);
+  queue.setSocialVideoJobPartCounts(complete.id, 1, 1);
+  queue.markSocialVideoJobPartDone(complete.id, 0, 'tg', {});
+  queue.markSocialVideoJobSourcePartDone(complete.id, 0, 'zalo', {});
+  assert.equal(await worker({} as any, queue.getSocialVideoJob(complete.id)!), true);
+  assert.equal(downloads, 0);
+  const partial = create('preview-partial');
+  queue.beginSocialVideoJob(partial.id);
+  const oldFile = path.join(root, 'preview-old.mp4');
+  writeFileSync(oldFile, 'old content');
+  const oldManifest = await queue.buildSocialVideoJobPartManifest([oldFile]);
+  queue.setSocialVideoJobPartManifests(partial.id, oldManifest, oldManifest);
+  queue.markSocialVideoJobPartDone(partial.id, 0, 'tg', {});
+  const before = queue.getSocialVideoJob(partial.id)!;
+  await assert.rejects(worker({} as any, before), /manifest changed after delivery/);
+  assert.deepEqual(queue.getSocialVideoJob(partial.id)?.sentParts, before.sentParts);
+  assert.equal(downloads, 1);
+  assert.equal(sends, 0);
+});
+
+
+test('canonical preview download keeps original URL in outgoing captions', async () => {
+  const url = 'https://vt.tiktok.com/caption/';
+  const href = new URL('https://www.tiktok.com/view/product/111');
+  href.searchParams.set('ec_search_share_params', JSON.stringify({ product_id: '111', group_id: '222', token_type: 'video', enter_from: 'feed' }));
+  const text = JSON.stringify({ action: 'recommened.link', title: url, href: href.href });
+  const file = path.join(root, 'preview-caption.mp4');
+  writeFileSync(file, 'fixture');
+  let caption = '', downloadedUrl = '';
+  const worker = createSocialVideoWorker({
+    downloadSocialVideo: async (value: string) => { downloadedUrl = value; return { paths: [file], meta: { platform: 'TikTok', sourceUrl: value }, requireAudio: false }; },
+    prepareTelegramVideoPaths: async () => [file], prepareZaloVideoPaths: async () => [file],
+    getVideoInfo: async () => ({ durationMs: 1000, width: 720, height: 1280 }), createSocialVideoThumbnail: async () => file,
+    cleanTemp: async () => {}, sleep: async () => {},
+    telegram: { sendVideo: async (_chat: unknown, video: { source: AsyncIterable<unknown> }, options: { caption: string }) => {
+      for await (const chunk of video.source) void chunk;
+      caption = options.caption; return { message_id: 1234 };
+    } } as any,
+  });
+  const job = queue.createDurableSocialVideoJob({ source: 'zalo', target: 'telegram', sourceMessageId: 'preview-caption', topicId: 1, text, url, zaloId: 'fixture', threadType: 1, mirrorSource: true });
+  const api = { uploadAttachment: async () => [{ fileUrl: 'https://fixture/video', thumbUrl: 'https://fixture/thumb' }], __zaloTgSendVideoWithClientId: async () => ({ msgId: 'caption' }) };
+  await worker(api as any, { ...queue.beginSocialVideoJob(job.id)!, audioLoudnormTarget: null });
+  assert.equal(downloadedUrl, 'https://www.tiktok.com/@_/video/222');
+  assert.ok(caption.includes(url));
+  assert.equal(queue.getSocialVideoJob(job.id)?.url, url);
+  assert.equal(queue.getSocialVideoJob(job.id)?.text, text);
+});

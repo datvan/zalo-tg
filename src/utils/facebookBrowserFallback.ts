@@ -233,7 +233,7 @@ export interface TargetFingerprint {
  * once playback produces real pixel data) — the frame hash alone directly verifies visual
  * content, not just metadata that two different clips could coincidentally share.
  */
-async function captureTargetFingerprint(page: import('puppeteer').Page): Promise<TargetFingerprint | undefined> {
+export async function captureTargetFingerprint(page: import('puppeteer').Page, sampleSeconds = 0.5): Promise<TargetFingerprint | undefined> {
   let aspect: number | undefined;
   let duration: number | undefined;
   for (let i = 0; i < 25 && aspect === undefined; i++) {
@@ -253,12 +253,12 @@ async function captureTargetFingerprint(page: import('puppeteer').Page): Promise
   let frameHash: string | undefined;
   let frameHashAtSeconds: number | undefined;
   for (let i = 0; i < 10 && !frameHash; i++) {
-    const captured = await page.evaluate(async () => {
+    const captured = await page.evaluate(async (sampleSeconds) => {
       const v = document.querySelector('video') as HTMLVideoElement | null;
       if (!v || v.readyState < 2 || !v.videoWidth) return undefined;
       // Freeze a decoded frame: playback currentTime can run ahead of the canvas pixels.
       v.pause();
-      const atSeconds = Math.min(0.5, v.duration / 2);
+      const atSeconds = Math.min(sampleSeconds, v.duration / 2);
       if (!Number.isFinite(atSeconds)) return undefined;
       if (Math.abs(v.currentTime - atSeconds) > 0.001) {
         await new Promise<void>((resolve, reject) => {
@@ -274,16 +274,13 @@ async function captureTargetFingerprint(page: import('puppeteer').Page): Promise
       canvas.height = SIZE;
       const ctx = canvas.getContext('2d');
       if (!ctx) return undefined;
+      ctx.imageSmoothingEnabled = false;
       ctx.drawImage(v, 0, 0, SIZE, SIZE);
       const { data } = ctx.getImageData(0, 0, SIZE, SIZE);
-      const gray: number[] = [];
-      for (let p = 0; p < data.length; p += 4) gray.push((data[p] + data[p + 1] + data[p + 2]) / 3);
-      return { gray, atSeconds: v.currentTime };
-    }).catch(() => undefined);
+      return { rgba: Array.from(data), atSeconds: v.currentTime };
+    }, sampleSeconds).catch(() => undefined);
     if (captured) {
-      const mean = captured.gray.reduce((s, x) => s + x, 0) / captured.gray.length;
-      frameHash = captured.gray.map(x => (x > mean ? '1' : '0')).join('');
-      frameHash = BigInt('0b' + frameHash).toString(16).padStart(16, '0');
+      frameHash = averageFrameHash(captured.rgba);
       frameHashAtSeconds = captured.atSeconds;
     } else {
       await new Promise(r => setTimeout(r, 500));
@@ -329,17 +326,29 @@ async function probeDuration(filePath: string): Promise<number | undefined> {
   });
 }
 
+function averageFrameHash(rgba: ArrayLike<number>): string {
+  const gray: number[] = [];
+  for (let i = 0; i < 256; i += 4) gray.push((rgba[i] + rgba[i + 1] + rgba[i + 2]) / 3);
+  const mean = gray.reduce((sum, value) => sum + value, 0) / gray.length;
+  return BigInt('0b' + gray.map(value => value > mean ? '1' : '0').join('')).toString(16).padStart(16, '0');
+}
+
 /** Same 8x8 average-hash algorithm as captureTargetFingerprint's browser-side canvas capture,
- * computed instead via ffmpeg for a downloaded candidate file, at a matching timestamp. */
-async function computeFrameHash(filePath: string, atSeconds: number): Promise<string | undefined> {
+ * computed instead via ffmpeg for a downloaded candidate file, at a matching timestamp.
+ * A browser at currentTime=t shows the last frame whose timestamp is <= t, while
+ * `ffmpeg -ss t` emits the first frame at or after t; at a scene cut those are different
+ * pictures. Decode the short window ending at t and hash its last frame instead. */
+export async function computeFrameHash(filePath: string, atSeconds: number): Promise<string | undefined> {
+  const end = Math.max(0, atSeconds);
+  const start = Math.max(0, end - 1);
   return new Promise((resolve) => {
     const p = spawn('ffmpeg', [
       '-v', 'error',
-      '-ss', String(Math.max(0, atSeconds)),
+      '-ss', String(start),
       '-i', filePath,
-      '-frames:v', '1',
-      '-vf', 'scale=8:8',
-      '-pix_fmt', 'gray',
+      '-t', String(end - start + 0.001),
+      '-vf', 'scale=8:8:flags=neighbor',
+      '-pix_fmt', 'rgba',
       '-f', 'rawvideo',
       'pipe:1',
     ], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -347,10 +356,8 @@ async function computeFrameHash(filePath: string, atSeconds: number): Promise<st
     p.stdout.on('data', d => chunks.push(d));
     p.on('close', () => {
       const buf = Buffer.concat(chunks);
-      if (buf.length < 64) { resolve(undefined); return; }
-      const mean = buf.reduce((s, x) => s + x, 0) / buf.length;
-      const bits = Array.from(buf.subarray(0, 64), x => (x > mean ? '1' : '0')).join('');
-      resolve(BigInt('0b' + bits).toString(16).padStart(16, '0'));
+      if (buf.length < 256 || buf.length % 256 !== 0) { resolve(undefined); return; }
+      resolve(averageFrameHash(buf.subarray(buf.length - 256)));
     });
     p.on('error', () => resolve(undefined));
   });
@@ -517,6 +524,8 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string, m
 
     let acceptedVideoPath: string | undefined;
     const tmpVideoPath = `${outPath}.candidate.mp4`;
+    const audioPath = `${outPath}.audio.m4a`;
+    let audioDownloaded = false;
     for (const candidateUrl of [...new Set(rankedVideoCandidates)]) {
       try {
         await downloadWithFetch(candidateUrl, tmpVideoPath);
@@ -527,12 +536,30 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string, m
           try { unlinkSync(tmpVideoPath); } catch { /* ignore */ }
           continue;
         }
+        // The player reports max(video, audio) duration. Some reels own a shorter video track
+        // than their audio (A3: 41.6s video, 61.0s audio), so the target element reports the
+        // audio length. Accept that only when the target's own audio explains the difference,
+        // and then require the frame hash to prove visual identity.
+        let requireFrameHash = false;
         if (fingerprint?.duration !== undefined) {
           const duration = await probeDuration(tmpVideoPath);
           if (duration !== undefined && !durationMatches(duration, fingerprint.duration)) {
-            console.warn(`[SocialVideo] Facebook browser fallback: discarding candidate — duration ${duration.toFixed(1)}s vs target ${fingerprint.duration.toFixed(1)}s, url=${candidateUrl.slice(0, 100)}`);
-            try { unlinkSync(tmpVideoPath); } catch { /* ignore */ }
-            continue;
+            let explainedByAudio = false;
+            if (duration < fingerprint.duration && !sourceMuted && dash.audio?.url) {
+              if (!audioDownloaded) {
+                await downloadWithFetch(dash.audio.url, audioPath);
+                audioDownloaded = true;
+              }
+              const audioDuration = await probeDuration(audioPath);
+              explainedByAudio = audioDuration !== undefined && durationMatches(audioDuration, fingerprint.duration);
+            }
+            if (!explainedByAudio) {
+              console.warn(`[SocialVideo] Facebook browser fallback: discarding candidate — duration ${duration.toFixed(1)}s vs target ${fingerprint.duration.toFixed(1)}s, url=${candidateUrl.slice(0, 100)}`);
+              try { unlinkSync(tmpVideoPath); } catch { /* ignore */ }
+              continue;
+            }
+            console.warn(`[SocialVideo] Facebook browser fallback: video ${duration.toFixed(1)}s shorter than target ${fingerprint.duration.toFixed(1)}s, explained by target-owned audio; frame hash required`);
+            requireFrameHash = true;
           }
         }
         if (fingerprint?.frameHash !== undefined && fingerprint.frameHashAtSeconds !== undefined) {
@@ -545,7 +572,13 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string, m
               continue;
             }
             console.warn(`[SocialVideo] Facebook browser fallback: candidate frame hash distance=${distance}/64 — accepting`);
+            requireFrameHash = false;
           }
+        }
+        if (requireFrameHash) {
+          console.warn(`[SocialVideo] Facebook browser fallback: discarding candidate — duration differs and no frame hash could verify it, url=${candidateUrl.slice(0, 100)}`);
+          try { unlinkSync(tmpVideoPath); } catch { /* ignore */ }
+          continue;
         }
         acceptedVideoPath = tmpVideoPath;
         break;
@@ -553,6 +586,7 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string, m
     }
 
     if (!acceptedVideoPath) {
+      if (audioDownloaded) { try { unlinkSync(audioPath); } catch { /* ignore */ } }
       const pageState = await page.evaluate(() => ({
         url: location.href,
         title: document.title,
@@ -578,17 +612,13 @@ export async function downloadFacebookViaBrowser(url: string, outPath: string, m
         writeFileSync(outPath, readFileSync(acceptedVideoPath));
         return { sourceMuted };
       }
-      const audioPath = `${outPath}.audio.m4a`;
-      try {
-        await downloadWithFetch(audioUrl, audioPath);
-        console.warn(`[SocialVideo] Facebook fallback muxing verified video with best-available audio track`);
-        await muxAudioVideo(acceptedVideoPath, audioPath, outPath);
-      } finally {
-        try { unlinkSync(audioPath); } catch { /* ignore */ }
-      }
+      if (!audioDownloaded) await downloadWithFetch(audioUrl, audioPath);
+      console.warn(`[SocialVideo] Facebook fallback muxing verified video with best-available audio track`);
+      await muxAudioVideo(acceptedVideoPath, audioPath, outPath);
       return { sourceMuted };
     } finally {
       try { unlinkSync(acceptedVideoPath); } catch { /* ignore */ }
+      try { unlinkSync(audioPath); } catch { /* ignore */ }
     }
   } finally {
     detachJobSignal();
