@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { extractDashStreams, resolveFacebookVideoId, captureTargetFingerprint, computeFrameHash, FRAME_HASH_MAX_DISTANCE } from '../src/utils/facebookBrowserFallback.ts';
+import { extractDashStreams, resolveFacebookVideoId, captureTargetFingerprint, computeFrameHash, downloadFacebookViaBrowser, FRAME_HASH_MAX_DISTANCE } from '../src/utils/facebookBrowserFallback.ts';
 
 const postUrl = 'https://www.facebook.com/story.php?story_fbid=122189620364643476&id=61569304280047';
 const postHtml = `<script type="application/json">${JSON.stringify({
@@ -106,6 +106,39 @@ try {
   for (const [file, filter] of [[fixture, "nullsrc=size=320x240:rate=10,geq=r='128+100*sin(X*0.19)*cos(Y*0.17)':g='128+100*sin(X*0.21)*cos(Y*0.23)':b='128+100*sin(X*0.27)*cos(Y*0.13)'"], [other, 'smptebars=size=320x240:rate=10']]) {
     execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', filter, '-t', '5', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', file]);
   }
+  const targetUrl = 'https://www.facebook.com/reel/1823941573071286/';
+  const candidateUrl = 'https://video.example.fbcdn.net/fixture.mp4';
+  const targetHtml = hydration('AVAILABLE_BUT_MUTED', [{ ...video, base_url: candidateUrl, width: 320, height: 240 }]);
+  let evaluations = 0;
+  let fetched = 0;
+  const fakePage = {
+    setUserAgent: async () => {}, setViewport: async () => {}, on: () => {}, goto: async () => {},
+    url: () => targetUrl, content: async () => targetHtml, close: async () => {},
+    evaluate: async () => {
+      evaluations++;
+      if (evaluations === 1) return { hasVideo: true };
+      if (evaluations === 2) return { src: candidateUrl };
+      if (evaluations === 3) return { width: 320, height: 240, duration: 5 };
+      if (evaluations <= 13) return { png: Buffer.from('invalid PNG').toString('base64'), atSeconds: 0.5 };
+      return { url: targetUrl, hasVideo: true };
+    },
+  };
+  const originalFetch = globalThis.fetch;
+  puppeteer.launch = async () => ({ on: () => {}, newPage: async () => fakePage, cookies: async () => [], close: async () => {} });
+  globalThis.fetch = async url => { assert.equal(url, candidateUrl); fetched++; return new Response(fs.readFileSync(fixture)); };
+  try {
+    const output = path.join(hashDir, 'unverified.mp4');
+    await assert.rejects(downloadFacebookViaBrowser(targetUrl, output), /could not find a video response matching the target/);
+    assert.equal(evaluations, 14, 'Browser PNG hashing must fail on every capture attempt');
+    assert.equal(fetched, 1, 'Matching-duration candidate must reach the download path');
+    assert.equal(fs.existsSync(output), false, 'Missing source hash must never produce an accepted video');
+    console.log('PNG FFmpeg hash failure: matching-duration candidate rejected');
+  } finally {
+    const { closeFacebookBrowser } = await import('../src/utils/facebookBrowserSession.ts');
+    await closeFacebookBrowser();
+    puppeteer.launch = originalLaunch;
+    globalThis.fetch = originalFetch;
+  }
   browser = await puppeteer.launch({ headless: true, args: ['--no-sandbox', '--allow-file-access-from-files'] });
   const page = await browser.newPage();
   await page.evaluateOnNewDocument(() => { globalThis.__name = value => value; });
@@ -121,6 +154,21 @@ try {
     assert.ok(distance(target.frameHash, same) <= FRAME_HASH_MAX_DISTANCE, `same video at ${time}s distance ${distance(target.frameHash, same)}`);
     assert.ok(distance(target.frameHash, different) > FRAME_HASH_MAX_DISTANCE, `different video at ${time}s must reject`);
   }
+  // Fine texture and a second encoding expose different resampling paths.
+  const textured = path.join(hashDir, 'textured.mp4');
+  const recompressed = path.join(hashDir, 'recompressed.mp4');
+  const texture = "nullsrc=size=320x240:rate=10,geq=r='128+50*sin(X*0.025)*cos(Y*0.035)+45*sin(X*0.41)*cos(Y*0.37)+35*sin(X*1.7+Y*1.3)':g='128+50*sin(X*0.025)*cos(Y*0.035)+45*sin(X*0.41)*cos(Y*0.37)+35*sin(X*1.7+Y*1.3)':b='128+50*sin(X*0.025)*cos(Y*0.035)+45*sin(X*0.41)*cos(Y*0.37)+35*sin(X*1.7+Y*1.3)'";
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', texture, '-t', '2', '-c:v', 'libx264', '-crf', '16', '-pix_fmt', 'yuv420p', textured]);
+  execFileSync('ffmpeg', ['-v', 'error', '-i', textured, '-c:v', 'libx264', '-crf', '22', '-pix_fmt', 'yuv420p', recompressed]);
+  await page.goto(pathToFileURL(textured).href);
+  await page.waitForFunction(() => document.querySelector('video')?.readyState >= 2);
+  const texturedTarget = await captureTargetFingerprint(page, 0.5);
+  const texturedCandidate = await computeFrameHash(recompressed, 0.5);
+  const unrelatedCandidate = await computeFrameHash(other, 0.5);
+  assert.ok(texturedTarget?.frameHash && texturedCandidate && unrelatedCandidate);
+  console.log('texture distances', distance(texturedTarget.frameHash, texturedCandidate), distance(texturedTarget.frameHash, unrelatedCandidate));
+  assert.ok(distance(texturedTarget.frameHash, texturedCandidate) <= FRAME_HASH_MAX_DISTANCE, 're-encoded target must match');
+  assert.ok(distance(texturedTarget.frameHash, unrelatedCandidate) > FRAME_HASH_MAX_DISTANCE, 'unrelated video must reject');
   // Scene cut between sample frames: rate 4 puts pattern frames at 0, 0.25, 0.5 and bars at 0.75.
   // A browser at currentTime 0.6 shows the 0.5 pattern frame; the candidate hash must match it.
   const cut = path.join(hashDir, 'cut.mp4');
@@ -129,7 +177,12 @@ try {
   const shown = await computeFrameHash(cut, 0.6);
   const before = await computeFrameHash(cut, 0.5);
   const after = await computeFrameHash(cut, 0.75);
+  await page.goto(pathToFileURL(cut).href);
+  await page.waitForFunction(() => document.querySelector('video')?.readyState >= 2);
+  const cutTarget = await captureTargetFingerprint(page, 0.6);
   assert.ok(shown && before && after, 'scene-cut fixture must decode');
+  assert.ok(cutTarget?.frameHash && distance(cutTarget.frameHash, shown) <= FRAME_HASH_MAX_DISTANCE, 'browser and candidate must select the same frame before the cut');
+  assert.ok(distance(cutTarget.frameHash, after) > FRAME_HASH_MAX_DISTANCE, 'browser frame must reject the next scene');
   console.log('scene cut distances', distance(shown, before), distance(shown, after));
   assert.ok(distance(shown, before) <= FRAME_HASH_MAX_DISTANCE, 'hash at 0.6s must use the frame displayed at 0.6s, not the next one');
   assert.ok(distance(shown, after) > FRAME_HASH_MAX_DISTANCE, 'next scene must remain distinguishable');
