@@ -11,12 +11,17 @@ process.env.TMP = dir;
 process.env.DATA_DIR = path.join(dir, 'data');
 process.env.SOCIAL_VIDEO_ALLOW_SILENT_KEYS = '';
 const fixture = path.join(dir, 'fixture.mp4');
-execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=10', '-t', '2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', fixture]);
+execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=10', '-t', '2', '-c:v', 'libx265', '-x265-params', 'log-level=error:pools=1', '-profile:v', 'main', '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p', fixture]);
 const fake = path.join(dir, 'ytdlp.mjs');
 fs.writeFileSync(fake, `import fs from 'node:fs'; const p=process.argv[process.argv.indexOf('-o')+1].replace('%(ext)s','mp4'); fs.copyFileSync(${JSON.stringify(fixture)},p); fs.writeFileSync(p.replace(/mp4$/, 'info.json'), JSON.stringify({title:'fixture'}));`);
 process.env.YTDLP_BIN = process.execPath;
 process.env.YTDLP_ARGS_PREFIX = fake;
 const { downloadSocialVideo } = await import('../src/utils/socialVideo.ts');
+const { encodeH265, probeMedia } = await import('../src/utils/media.ts');
+const probe = await probeMedia(fixture);
+assert.equal(probe.video.codec, 'hevc');
+assert.equal(probe.audio, undefined);
+assert.equal((await encodeH265(fixture, { purpose: 'social', probe })).kind, 'passthrough');
 const initial = 'https://www.threads.com/share/BACt2nkoae';
 const canonical = 'https://www.threads.com/@creator/post/Dbt7f55kwAc';
 const video = 'https://fixture.invalid/target.mp4';
@@ -51,6 +56,8 @@ for (const [label, metadata, allowed] of [
     if (allowed) {
       const result = await downloadSocialVideo(initial, true);
       assert.equal(result.requireAudio, false);
+      assert.equal(result.paths.length, 1);
+      assert.deepEqual(fs.readFileSync(result.paths[0]), fs.readFileSync(fixture));
       for (const p of result.paths) fs.rmSync(p, { force: true });
     } else {
       await assert.rejects(downloadSocialVideo(initial, true), /refusing silent upload/);
