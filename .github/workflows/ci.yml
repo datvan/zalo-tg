@@ -27,6 +27,12 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
+          ffprobe -version
       - run: npm ci
       - run: go test ./...
       - run: npm run tui:build
