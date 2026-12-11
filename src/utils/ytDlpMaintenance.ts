@@ -39,21 +39,22 @@ function pipBinPath(): string {
   return existsSync(ytDlpBin) ? path.join(path.dirname(ytDlpBin), 'pip.exe') : 'pip';
 }
 
-function runCapture(command: string, args: string[], timeoutMs: number): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  const { promise, resolve } = Promise.withResolvers<{ code: number | null; stdout: string; stderr: string }>();
+function runCapture(command: string, args: string[], timeoutMs: number): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+  const { promise, resolve } = Promise.withResolvers<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }>();
   const p = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '';
   let stderr = '';
-  const timer = setTimeout(() => { p.kill(); }, timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; p.kill(); }, timeoutMs);
   p.stdout.on('data', d => { stdout += String(d); });
   p.stderr.on('data', d => { stderr += String(d); });
-  p.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
-  p.on('error', err => { clearTimeout(timer); resolve({ code: null, stdout, stderr: String(err) }); });
+  p.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr, timedOut }); });
+  p.on('error', err => { clearTimeout(timer); resolve({ code: null, stdout, stderr: String(err), timedOut }); });
   return promise;
 }
 
 export async function currentYtDlpVersion(): Promise<string | undefined> {
-  const { code, stdout } = await runCapture(ytDlpBinPath(), ['--version'], 15_000);
+  const { code, stdout } = await runCapture(ytDlpBinPath(), ['--version'], positiveEnv('YTDLP_VERSION_TIMEOUT_MS', 60_000));
   return code === 0 ? stdout.trim() : undefined;
 }
 
@@ -72,14 +73,30 @@ export async function upgradeYtDlp(): Promise<{ ok: boolean; version?: string; e
  * resolve a playable format against YouTube's current client requirements. */
 const CANARY_URL = process.env.YTDLP_CANARY_URL?.trim() || 'https://www.youtube.com/watch?v=jNQXAC9IVRw';
 
-export async function checkYtDlpExtractionAlive(): Promise<{ alive: boolean; reason?: string }> {
-  const { code, stderr } = await runCapture(
+export type YtDlpCheckResult = { alive: boolean; timedOut?: boolean; reason?: string };
+
+/** A slow check (yt-dlp took longer than the limit and was killed) is NOT proof YouTube broke:
+ * it reports `timedOut` with `alive: false` so callers can tell it apart from a real failure. */
+export async function checkYtDlpExtractionAlive(timeoutMs = positiveEnv('YTDLP_CHECK_TIMEOUT_MS', 90_000)): Promise<YtDlpCheckResult> {
+  const { code, stderr, timedOut } = await runCapture(
     ytDlpBinPath(),
     ['--no-warnings', '-f', 'bv*+ba/b', '--simulate', CANARY_URL],
-    30_000,
+    timeoutMs,
   );
   if (code === 0) return { alive: true };
+  if (timedOut) return { alive: false, timedOut: true, reason: `kiểm tra yt-dlp quá thời gian (${Math.round(timeoutMs / 1000)} giây)` };
   return { alive: false, reason: stderr.trim().slice(-500) || `yt-dlp exit ${code}` };
+}
+
+/** One retry after a pause, so a transient slowdown or network blip does not raise an alert. */
+export async function checkYtDlpExtractionWithRetry(
+  check: () => Promise<YtDlpCheckResult> = checkYtDlpExtractionAlive,
+  retryDelayMs = 30_000,
+): Promise<YtDlpCheckResult> {
+  const first = await check();
+  if (first.alive) return first;
+  await new Promise(r => setTimeout(r, retryDelayMs));
+  return check();
 }
 
 const DEFAULT_CHECK_INTERVAL_MS = 6 * 60 * 60_000; // matches the Facebook session watchdog cadence.
@@ -102,15 +119,22 @@ export function startYtDlpWatchdog(onExtractionDead: (reason: string) => void): 
     if (!upgrade.ok) console.warn('[YtDlpWatchdog] upgrade failed:', upgrade.error);
     else if (upgrade.version) console.log(`[YtDlpWatchdog] yt-dlp version: ${upgrade.version}`);
 
-    let result: { alive: boolean; reason?: string };
+    let result: YtDlpCheckResult;
     try {
-      result = await checkYtDlpExtractionAlive();
+      result = await checkYtDlpExtractionWithRetry();
     } catch (err) {
       console.warn('[YtDlpWatchdog] extraction check failed:', err instanceof Error ? err.message : err);
       return;
     }
     if (result.alive) {
       markHealth({ ytDlpOk: true, ytDlpCheckedAt: new Date().toISOString(), ytDlpVersion: upgrade.version, ytDlpError: undefined });
+      return;
+    }
+    if (result.timedOut) {
+      // Unknown, not broken: leave ytDlpOk unset so nothing reads a slow check as a dead extractor.
+      markHealth({ ytDlpOk: undefined, ytDlpCheckedAt: new Date().toISOString(), ytDlpVersion: upgrade.version, ytDlpError: result.reason });
+      // Both attempts were too slow, not a proven YouTube break: log only, no Telegram alert.
+      console.warn(`[YtDlpWatchdog] extraction check timed out twice: ${result.reason}`);
       return;
     }
     markHealth({ ytDlpOk: false, ytDlpCheckedAt: new Date().toISOString(), ytDlpVersion: upgrade.version, ytDlpError: result.reason });
