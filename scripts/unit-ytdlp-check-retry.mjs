@@ -20,3 +20,8 @@ c = calls({ alive: false, reason: 'ERROR: sign in' });
 const h = await checkYtDlpExtractionWithRetry(c, 0);
 assert.equal(h.alive, false); assert.ok(!h.timedOut);
 console.log('unit-ytdlp-check-retry OK');
+
+const c5 = calls({ alive: false, reason: 'ERROR: sign in' }, { alive: false, timedOut: true, reason: 'slow' });
+const r5 = await checkYtDlpExtractionWithRetry(c5, 0);
+assert.ok(!r5.timedOut, 'real first failure is kept when the retry only times out');
+console.log('unit-ytdlp-check-retry (first failure kept) OK');
