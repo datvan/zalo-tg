@@ -96,7 +96,9 @@ export async function checkYtDlpExtractionWithRetry(
   const first = await check();
   if (first.alive) return first;
   await new Promise(r => setTimeout(r, retryDelayMs));
-  return check();
+  const second = await check();
+  // A genuine failure on the first try must not be hidden by a slow second try.
+  return second.alive || !second.timedOut || first.timedOut ? second : first;
 }
 
 const DEFAULT_CHECK_INTERVAL_MS = 6 * 60 * 60_000; // matches the Facebook session watchdog cadence.

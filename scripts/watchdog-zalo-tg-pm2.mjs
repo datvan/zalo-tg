@@ -15,6 +15,7 @@ const healthPath = path.join(dataDir, 'health.json');
 const app = process.env.ZALO_TG_PM2_APP || 'zalo-tg';
 const maxHealthAgeMs = Number(process.env.WATCHDOG_MAX_HEALTH_AGE_MS || 3 * 60_000);
 const maxJobAgeMs = Number(process.env.WATCHDOG_MAX_JOB_AGE_MS || (Number(process.env.SOCIAL_JOB_TIMEOUT_MS || 12 * 60_000) + 3 * 60_000));
+const bootGraceMs = Number(process.env.WATCHDOG_BOOT_GRACE_MS || 5 * 60_000);
 const minRestartGapMs = Number(process.env.WATCHDOG_MIN_RESTART_GAP_MS || 2 * 60_000);
 const maxZaloEventAgeMs = Number(process.env.WATCHDOG_MAX_ZALO_EVENT_AGE_MS || 3 * 60 * 60_000);
 const minZaloRuntimeBeforeStaleMs = Number(process.env.WATCHDOG_MIN_ZALO_RUNTIME_BEFORE_STALE_MS || 30 * 60_000);
@@ -113,6 +114,13 @@ catch { restart('health.json invalid'); process.exit(); }
 
 const updatedAge = ageMs(h.updatedAt);
 if (!Number.isFinite(updatedAge) || updatedAge > maxHealthAgeMs) {
+  // A just-restarted app on a loaded machine can take minutes before its first health write;
+  // the stale age then still belongs to the previous process. Give it a boot grace first.
+  const uptimeMs = Date.now() - Number(proc.pm2_env?.pm_uptime);
+  if (Number.isFinite(uptimeMs) && uptimeMs >= 0 && uptimeMs < bootGraceMs) {
+    log(`SKIP restart boot grace uptime=${sec(uptimeMs)} reason=health stale ${sec(updatedAge)}`);
+    process.exit();
+  }
   restart(`health stale ${sec(updatedAge)}`);
   process.exit();
 }
