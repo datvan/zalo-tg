@@ -140,8 +140,8 @@ test('profile becoming busy after planning blocks removal', async () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('index wires startup, shutdown, actual queues and configured admins', () => {
-  const index = readFileSync('src/index.ts', 'utf8');
+test('bridge wires startup, shutdown, actual queues and configured admins', () => {
+  const index = readFileSync('src/bridge.ts', 'utf8');
   assert.match(index, /adminUserIds: config\.telegram\.adminUserIds/);
   assert.match(index, /health\.queueRunning.*health\.queueLength/s);
   assert.match(index, /getTgQueueState\(\)\.isBusy/);

@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, writeFileSync } from 'fs';
 import path from 'path';
 import puppeteer, { type Browser, type Cookie } from 'puppeteer';
 import { markHealth } from '../health.js';
@@ -22,12 +22,36 @@ export const FB_NETSCAPE_COOKIES_PATH = process.env.FB_COOKIES_PATH?.trim()
 
 let browserPromise: Promise<Browser> | undefined;
 
-async function launchBrowser(): Promise<Browser> {
-  const browser = await puppeteer.launch({
-    headless: true,
+export function facebookLaunchOptions(exists: (path: string) => boolean = existsSync) {
+  const executablePath = [
+    process.env.FB_CHROME_PATH?.trim(),
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  ].find(candidate => candidate && exists(candidate));
+  return {
+    headless: true as const,
     userDataDir: FB_PROFILE_DIR,
     args: ['--no-sandbox', '--disable-setuid-sandbox', '--autoplay-policy=no-user-gesture-required', '--disable-dev-shm-usage', '--restore-last-session'],
-  });
+    ...(executablePath ? { executablePath } : {}),
+  };
+}
+
+export async function launchFacebookWithFallback<T>(
+  options: ReturnType<typeof facebookLaunchOptions>,
+  launch: (options: ReturnType<typeof facebookLaunchOptions>) => Promise<T>,
+): Promise<T> {
+  if (!options.executablePath) return launch(options);
+  try {
+    return await launch(options);
+  } catch {
+    console.warn('[FacebookSession] Installed Chrome launch failed; trying Puppeteer default.');
+    const { executablePath: _executablePath, ...defaultOptions } = options;
+    return launch(defaultOptions);
+  }
+}
+
+async function launchBrowser(): Promise<Browser> {
+  const browser = await launchFacebookWithFallback(facebookLaunchOptions(), options => puppeteer.launch(options));
   browser.on('disconnected', () => { browserPromise = undefined; });
   return browser;
 }

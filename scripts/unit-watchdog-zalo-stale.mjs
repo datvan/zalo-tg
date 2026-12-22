@@ -2,6 +2,7 @@
 import { recoveryDecision } from '../dist/utils/recoveryPolicy.js';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { restartStopped } from './watchdog-recovery.mjs';
 function shouldRestart(h, now, cfg = {}) { return recoveryDecision(h, now, cfg)?.reason ?? false; }
 const now=Date.parse('2026-06-02T04:02:54.442Z');
 assert.strictEqual(shouldRestart({startedAt:'2026-05-31T06:34:18.049Z',zaloStartedAt:'2026-05-31T06:34:18.794Z',lastTelegramUpdateAt:'2026-06-02T04:02:51.215Z',lastTgToZaloSuccessAt:'2026-06-02T04:02:51.240Z',lastZaloEventAt:'2026-06-01T17:52:03.292Z',lastZaloToTgSuccessAt:'2026-06-01T17:52:14.693Z'}, now), 'zalo-listener-stale', 'old one-way incident must restart');
@@ -32,10 +33,11 @@ for (const code of [3000, 3003]) {
 // Exercise the real restart gate with fake PM2 and marker storage; never run watchdog startup.
 const watchdog = readFileSync(new URL('./watchdog-zalo-tg-pm2.mjs', import.meta.url), 'utf8');
 let marker, restarts = 0;
-const gate = vm.createContext({ Date, Number, markerPath: 'fixture', minRestartGapMs: 120_000, app: 'fixture', process: {},
+const gate = vm.createContext({ Date, Number, markerPath: 'fixture', minRestartGapMs: 120_000, app: 'fixture', process: {}, proc: { pid: 0 }, watchedHolder: undefined,
+  restartStopped, processAlive: () => false, killProcess: () => {}, sleep: () => {},
   readFileSync: () => { if (marker === undefined) throw new Error('missing'); return marker; },
   writeFileSync: (_path, value) => { marker = value; }, log: () => {}, pm2: () => { restarts++; } });
 vm.runInContext(watchdog.slice(watchdog.indexOf('function inCooldown()'), watchdog.indexOf('let proc;')), gate);
-vm.runInContext('restart("zalo-disconnected"); restart("zalo-disconnected");', gate);
-assert.equal(restarts, 1, 'confirmed failures must not restart twice within cooldown');
+await vm.runInContext('(async () => { await restart("zalo-disconnected"); await restart("zalo-disconnected"); })()', gate);
+assert.equal(restarts, 2, 'one stop and one start within cooldown');
 console.log('unit-watchdog-zalo-stale: OK');
