@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import path from 'node:path';
 import ts from 'typescript';
 import { recoveryDecision } from '../dist/utils/recoveryPolicy.js';
+import { restartStopped, waitingCount, foreignHealth } from './watchdog-recovery.mjs';
 
 const watchdog = readFileSync(new URL('./watchdog-zalo-tg-pm2.mjs', import.meta.url), 'utf8');
 const now = Date.parse('2026-11-18T12:00:00Z');
@@ -11,9 +12,10 @@ const minute = 60_000;
 const iso = ms => new Date(ms).toISOString();
 const files = new Map();
 let restarts = 0;
-async function check({ time = now, pending = 3, failure = false, poll = time, uptime = now - 60 * minute, pid = 12, localServer = null, cooldown = false } = {}) {
-  const logs = [], requests = [];
-  const health = { pid, startedAt: iso(uptime), updatedAt: iso(time), lastZaloEventAt: iso(time), lastTelegramPollAt: poll === null ? undefined : iso(poll) };
+async function check({ time = now, pending = 3, failure = false, poll = time, uptime = now - 60 * minute, pid = 12, localServer = null, cooldown = false, holderPid = pid, holderStart = uptime, lockPid = holderPid, healthExtra = {}, lockHeld = true, reverifyFails = false, healthMode = 'normal', badStart = false } = {}) {
+  const logs = [], requests = [], kills = [], pmCalls = [];
+  let probes = 0;
+  const health = { pid: holderPid, startedAt: iso(holderStart), updatedAt: iso(time), lastZaloEventAt: iso(time), lastTelegramPollAt: poll === null ? undefined : iso(poll), ...healthExtra };
   class Clock extends Date { static now() { return time; } }
   const context = vm.createContext({
     Date: Clock, Number, JSON, Math, Infinity, path, fileURLToPath: () => '/repo/scripts/watchdog-zalo-tg-pm2.mjs',
@@ -28,10 +30,16 @@ async function check({ time = now, pending = 3, failure = false, poll = time, up
         return { pending_update_count: pending };
       }
     },
-    recoveryDecision, mkdirSync() {},
-    existsSync: () => true,
+    recoveryDecision, restartStopped, waitingCount, foreignHealth,
+    processAlive: () => false, killProcess: (target, tree) => kills.push({ target, tree }), processStartTime: () => badStart ? NaN : holderStart, isLockHeld: () => lockHeld && !(reverifyFails && ++probes > 2), sleep: () => {}, mkdirSync() {},
+    existsSync: file => !file.endsWith('health.json') || healthMode !== 'missing',
     readFileSync(file) {
-      if (file.endsWith('health.json')) return JSON.stringify(health);
+      if (file.endsWith('health.json')) {
+        if (healthMode === 'missing') throw new Error('missing');
+        if (healthMode === 'invalid') return '{';
+        return JSON.stringify(health);
+      }
+      if (file.endsWith('bridge-lock.json')) return JSON.stringify({ pid: lockPid, processStartedAt: iso(holderStart) });
       if (file.endsWith('last-restart.txt') && cooldown) return String(time);
       if (!files.has(file)) throw new Error('missing');
       return files.get(file);
@@ -40,14 +48,14 @@ async function check({ time = now, pending = 3, failure = false, poll = time, up
     appendFileSync() {}, console: { log: line => logs.push(line) },
     execFileSync(_node, args) {
       if (args.includes('jlist')) return JSON.stringify([{ name: 'zalo-tg', pid, pm2_env: { status: 'online', pm_uptime: uptime } }]);
-      assert.ok(args.includes('restart')); restarts++; return '';
+      assert.ok(args.includes('restart') || args.includes('stop')); pmCalls.push(args[0]); if (args.includes('restart')) restarts++; return '';
     },
   });
   const source = watchdog.replace(/^import .*;\r?\n/gm, '').replaceAll('import.meta.url', '"file:///repo/scripts/watchdog-zalo-tg-pm2.mjs"');
   try { await vm.runInContext(`(async () => { ${source} })()`, context); }
   catch (err) { if (err.message !== 'EXIT') throw err; }
   assert.ok(logs.every(line => !line.includes('SECRET_TOKEN')), 'never log token, including errors');
-  return { logs: logs.join('\n'), requests };
+  return { logs: logs.join('\n'), requests, kills, pmCalls };
 }
 
 assert.match((await check({ poll: null })).logs, /RESTART.*telegram-polling-stuck/, 'incident: fresh health and Zalo must not mask polling never started');
@@ -85,6 +93,53 @@ assert.doesNotMatch(result.logs, /tgActiveAge=missing/);
 const beforeCooldown = restarts;
 assert.match((await check({ poll: null, cooldown: true })).logs, /SKIP restart cooldown reason=telegram-polling-stuck/);
 assert.equal(restarts, beforeCooldown);
+
+files.clear();
+let holder = await check({ holderPid: 77, uptime: now - minute, holderStart: now - 60 * minute, pending: 0 });
+assert.match(holder.logs, /OK .*watchedPid=77.*tgPollAge=0s/);
+assert.deepEqual(holder.kills, []);
+assert.deepEqual(holder.pmCalls, []);
+files.clear();
+holder = await check({ holderPid: 77, uptime: now - minute, holderStart: now - 60 * minute, healthExtra: { zaloConnectionState: 'disconnected' } });
+assert.match(holder.logs, /KILLED verified holder pid=77.*zalo-disconnected/);
+assert.deepEqual(holder.kills, [{ target: 77, tree: true }]);
+assert.deepEqual(holder.pmCalls, []);
+files.clear();
+holder = await check({ holderPid: 77, uptime: now - minute, holderStart: now - 60 * minute, poll: null });
+assert.match(holder.logs, /KILLED verified holder pid=77.*telegram-polling-stuck/);
+assert.deepEqual(holder.pmCalls, []);
+files.clear();
+holder = await check({ holderPid: 77, uptime: now - minute, holderStart: now - 60 * minute, healthExtra: { queueRunning: true, currentJobStartedAt: iso(now - 30 * minute) } });
+assert.match(holder.logs, /KILLED verified holder pid=77.*queue stuck/);
+assert.deepEqual(holder.pmCalls, []);
+files.clear();
+holder = await check({ holderPid: 77, healthExtra: { zaloConnectionState: 'disconnected' }, reverifyFails: true });
+assert.deepEqual(holder.kills, []);
+assert.deepEqual(holder.pmCalls, []);
+assert.match(holder.logs, /could not be verified/);
+files.clear();
+holder = await check({ holderPid: 77, lockPid: 78, badStart: true, healthExtra: { zaloConnectionState: 'disconnected' } });
+assert.deepEqual(holder.kills, []);
+assert.deepEqual(holder.pmCalls, []);
+assert.match(holder.logs, /unverified/);
+files.clear();
+for (const healthMode of ['missing', 'invalid', 'normal']) {
+  const healthExtra = healthMode === 'normal' ? { pid: 12 } : {};
+  holder = await check({ holderPid: 77, holderStart: now - 4 * minute, healthMode, healthExtra });
+  assert.match(holder.logs, /boot grace/);
+  assert.deepEqual(holder.kills, []);
+  assert.deepEqual(holder.pmCalls, []);
+  files.clear();
+  holder = await check({ holderPid: 77, holderStart: now - 6 * minute, healthMode, healthExtra });
+  assert.match(holder.logs, /KILLED verified holder pid=77.*holder health stale/);
+  assert.deepEqual(holder.kills, [{ target: 77, tree: true }]);
+  assert.deepEqual(holder.pmCalls, []);
+  files.clear();
+}
+holder = await check({ holderPid: 77, holderStart: now - 6 * minute, healthExtra: { updatedAt: iso(now - 4 * minute) } });
+assert.deepEqual(holder.kills, [{ target: 77, tree: true }]);
+assert.deepEqual(holder.pmCalls, []);
+files.clear();
 
 // Exercise the bot's real callApi wrapper without credentials, network or runtime files.
 const botSource = readFileSync(new URL('../src/telegram/bot.ts', import.meta.url), 'utf8');

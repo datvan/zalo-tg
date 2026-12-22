@@ -2,7 +2,7 @@ import assert from 'assert/strict';
 import { readFileSync } from 'fs';
 
 const files = [
-  'src/index.ts',
+  'src/bridge.ts',
   'src/telegram/handler.ts',
   'src/zalo/handler.ts',
   'src/utils/media.ts',

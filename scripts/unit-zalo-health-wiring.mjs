@@ -40,15 +40,15 @@ assertCallsMarkHealth(telegramHandler, 'src/telegram/handler.ts', 'lastTgToZaloS
 // The coordinator owns retry so retired zca-js listeners cannot resurrect through
 // an internal retry timer. It must observe lifecycle events and use a bounded,
 // jittered backoff instead of delegating retry to zca-js.
-const indexTs = read('index.ts');
-assert.ok(/listener\.start\(\s*\{\s*retryOnClose:\s*false/.test(indexTs), 'src/index.ts must disable zca-js internal retry');
-assert.ok(/RECOVERY_MAX_ATTEMPTS/.test(indexTs), 'src/index.ts must bound coordinator reconnect attempts');
-assert.ok(/recoveryDelay/.test(indexTs), 'src/index.ts must use recovery backoff with jitter');
-assert.ok(/listener\.on\(\s*['"]error['"]/.test(indexTs), 'src/index.ts must handle listener "error" events');
-assert.ok(/listener\.on\(\s*['"]closed['"]/.test(indexTs), 'src/index.ts must handle listener "closed" events');
+const indexTs = read('bridge.ts');
+assert.ok(/listener\.start\(\s*\{\s*retryOnClose:\s*false/.test(indexTs), 'src/bridge.ts must disable zca-js internal retry');
+assert.ok(/RECOVERY_MAX_ATTEMPTS/.test(indexTs), 'src/bridge.ts must bound coordinator reconnect attempts');
+assert.ok(/recoveryDelay/.test(indexTs), 'src/bridge.ts must use recovery backoff with jitter');
+assert.ok(/listener\.on\(\s*['"]error['"]/.test(indexTs), 'src/bridge.ts must handle listener "error" events');
+assert.ok(/listener\.on\(\s*['"]closed['"]/.test(indexTs), 'src/bridge.ts must handle listener "closed" events');
 assert.ok(!/process\.exit\(14\)/.test(indexTs), 'closed listener must not crash-loop PM2 with exit 14');
 assert.match(indexTs, /recoveryDecision\(getHealth\(\)\)/);
-assert.ok(/setTelegramApi\s*=\s*setupTelegramHandler/.test(indexTs), 'index.ts must own the Telegram API setter');
+assert.ok(/setTelegramApi\s*=\s*setupTelegramHandler/.test(indexTs), 'bridge.ts must own the Telegram API setter');
 assert.ok(/stopOwnedApi\(false\)/.test(indexTs), 'installing a freshly authenticated API must preserve the QR login cache');
 assert.ok(/wiredZaloApis\.has\(api as object\)/.test(indexTs), 'Zalo handler wiring must be idempotent per API instance');
 assert.ok(/api: ZaloAPI \| null/.test(telegramHandler), 'Telegram API setter must accept null during recovery');
