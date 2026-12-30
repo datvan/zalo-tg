@@ -112,8 +112,8 @@ Copy [.env.example](.env.example) để có template đầy đủ. Bảng config
 | `ZALO_EXCLUDE_THREADS` | trống | app | Danh sách thread không mirror, phân tách bằng dấu phẩy: `type:id` (type `0`=DM, `1`=nhóm); id trần được coi là nhóm. Tin nhắn, cảm xúc, thu hồi từ thread bị loại sẽ bị bỏ qua hoàn toàn. |
 | `LOCAL_BOT_API` | `0` | app | `1` gửi request Telegram Bot API qua `TG_LOCAL_SERVER`; `0` dùng official `api.telegram.org`. |
 | `TG_LOCAL_SERVER` | `http://127.0.0.1:8081` | app / Compose override | Endpoint Local Bot API. Chỉ bắt buộc khi `LOCAL_BOT_API=1`; Compose override thành `http://telegram-bot-api:8081`. |
-| `TG_API_ID` | rỗng | Docker Compose | Telegram API ID cho container `telegram-bot-api`; lấy tại my.telegram.org. |
-| `TG_API_HASH` | rỗng | Docker Compose | Telegram API hash cho container `telegram-bot-api`. |
+| `TG_API_ID` | rỗng | app / Docker Compose | Telegram API ID cho app và container `telegram-bot-api`; lấy tại my.telegram.org. |
+| `TG_API_HASH` | rỗng | app / Docker Compose | Telegram API hash. Khi có cả hai thông tin và `LOCAL_BOT_API=0`, app tải file trên 20 MB qua MTProto (tối đa 2000 MB). Bot session mặc định lưu tại `data/tg-mtproto.session`; cần giữ bí mật. |
 | `TG_LOCAL_PORT` | `8081` | Docker Compose | Port host expose cho Local Bot API service. |
 | `ZALO_TG_SHARED_TMP_ROOT` | tự động | app | Root temp dùng chung cho file path mà bridge và Local Bot API đều phải thấy. Mặc định là `/tmp` khi bật local mode trên POSIX, còn lại dùng temp của OS. |
 | `ZALO_TG_RUNNER` | unset | app / Compose | Chỉ set `1` khi có supervisor ngoài restart process theo exit code update/restart. Không set `0`; để unset. |

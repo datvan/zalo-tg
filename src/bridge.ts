@@ -5,6 +5,7 @@ import { getZaloApi, resetZaloApi } from './zalo/client.js';
 import { setupZaloHandler } from './zalo/handler.js';
 import { tgBot } from './telegram/bot.js';
 import { setupTelegramHandler } from './telegram/handler.js';
+import { stopMtprotoClient } from './telegram/mtproto.js';
 import { config } from './config.js';
 import { getHealth, markError, markHealth, startHealth } from './health.js';
 import { startFacebookSessionWatchdog, closeFacebookBrowser } from './utils/facebookBrowserSession.js';
@@ -370,6 +371,7 @@ async function main(): Promise<void> {
       try { tgBot.stop(signal); } catch {}
       for (const dispose of disposers) dispose();
       await stopSocialVideoQueue();
+      await stopMtprotoClient();
       await closeFacebookBrowser();
       await closeTikTokBrowser();
     } finally {

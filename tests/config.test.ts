@@ -7,6 +7,7 @@ const cwd = path.resolve(import.meta.dirname, '..');
 
 const CONFIG_KEYS = [
   'TG_TOKEN', 'TG_GROUP_ID', 'LOCAL_BOT_API', 'TG_LOCAL_SERVER',
+  'TG_API_ID', 'TG_API_HASH',
   'DATA_DIR', 'ZALO_CREDENTIALS_PATH', 'ZALO_SKIP_MUTED_GROUPS', 'ZALO_MUTE_SILENT',
   'ZALO_DM_NATIVE_REACTION', 'ZALO_EXCLUDE_THREADS',
 ] as const;
@@ -110,9 +111,20 @@ test('local Bot API mode requires a valid HTTP URL and trims trailing slashes', 
     TG_LOCAL_SERVER: 'http://localhost:8081///',
   });
   assert.equal(enabled.status, 0, enabled.stderr);
-  assert.equal(JSON.parse(enabled.stdout).telegram.localServer, 'http://localhost:8081');
+  const enabledCfg = JSON.parse(enabled.stdout);
+  assert.equal(enabledCfg.telegram.localServer, 'http://localhost:8081');
+  assert.equal(enabledCfg.telegram.fileLimitBytes, 2000 * 1024 * 1024);
 
   const disabled = runConfig({ ...valid, LOCAL_BOT_API: '0', TG_LOCAL_SERVER: 'not a URL' });
   assert.equal(disabled.status, 0, disabled.stderr);
-  assert.equal(JSON.parse(disabled.stdout).telegram.localServer, null);
+  const disabledCfg = JSON.parse(disabled.stdout);
+  assert.equal(disabledCfg.telegram.localServer, null);
+  assert.equal(disabledCfg.telegram.mtprotoEnabled, false);
+  assert.equal(disabledCfg.telegram.fileLimitBytes, 20 * 1024 * 1024);
+
+  const mtproto = runConfig({ ...valid, TG_API_ID: '12345', TG_API_HASH: '0123456789abcdef0123456789abcdef' });
+  assert.equal(mtproto.status, 0, mtproto.stderr);
+  const mtprotoCfg = JSON.parse(mtproto.stdout);
+  assert.equal(mtprotoCfg.telegram.mtprotoEnabled, true);
+  assert.equal(mtprotoCfg.telegram.fileLimitBytes, 2000 * 1024 * 1024);
 });

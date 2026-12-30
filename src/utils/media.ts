@@ -362,16 +362,15 @@ export function telegramMediaBatches<T>(items: T[], size = 10): T[][] {
   return batches;
 }
 
+export function buildTempFilePath(fileName?: string): string {
+  mkdirSync(TMP_DIR, { recursive: true });
+  const baseName = sanitizeFileName(fileName ?? `download_${Date.now()}`);
+  return path.join(TMP_DIR, `${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${baseName}`);
+}
+
 export async function downloadToTemp(url: string, fileName?: string, allowLocalFile = false): Promise<string> {
   if (url.startsWith('file:') && !allowLocalFile) throw new Error('Local file URLs require trusted Telegram Local Bot API');
-  mkdirSync(TMP_DIR, { recursive: true });
-
-  // Sanitize filename and add a unique prefix so concurrent downloads
-  // with the same logical name (e.g. multiple 'photo.jpg' in a media group)
-  // do not overwrite each other.
-  const baseName = sanitizeFileName(fileName ?? `download_${Date.now()}`);
-
-  const filePath = path.join(TMP_DIR, `${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${baseName}`);
+  const filePath = buildTempFilePath(fileName);
 
   try {
     if (url.startsWith('file:')) {
