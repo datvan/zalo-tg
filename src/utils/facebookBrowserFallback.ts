@@ -337,13 +337,13 @@ function averageFrameHash(rgba: ArrayLike<number>): string {
 export async function computeFrameHash(filePath: string | Buffer, atSeconds: number): Promise<string | undefined> {
   const end = Math.max(0, atSeconds);
   const start = Math.max(0, end - 1);
-  return new Promise((resolve) => {
+  const hash = (filter: string): Promise<string | undefined> => new Promise((resolve) => {
     const p = spawn('ffmpeg', [
       '-v', 'error',
       ...(typeof filePath === 'string' ? ['-ss', String(start)] : []),
       '-i', typeof filePath === 'string' ? filePath : 'pipe:0',
       ...(typeof filePath === 'string' ? ['-t', String(end - start + 0.001)] : ['-frames:v', '1']),
-      '-vf', 'format=rgba,scale=8:8:flags=bilinear',
+      '-vf', filter,
       '-pix_fmt', 'rgba',
       '-f', 'rawvideo',
       'pipe:1',
@@ -361,6 +361,9 @@ export async function computeFrameHash(filePath: string | Buffer, atSeconds: num
     });
     p.on('error', () => resolve(undefined));
   });
+  const first = await hash('format=rgba,scale=8:8:flags=bilinear');
+  if (first !== undefined || typeof filePath !== 'string') return first;
+  return hash('scale=in_primaries=bt709:out_primaries=bt709,format=rgba,scale=8:8:flags=bilinear');
 }
 
 export const FRAME_HASH_MAX_DISTANCE = 20;

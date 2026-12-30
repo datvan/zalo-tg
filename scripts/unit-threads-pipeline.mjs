@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-pipeline-'));
@@ -11,7 +11,7 @@ process.env.TMP = dir;
 process.env.DATA_DIR = path.join(dir, 'data');
 process.env.SOCIAL_VIDEO_ALLOW_SILENT_KEYS = '';
 const fixture = path.join(dir, 'fixture.mp4');
-execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=10', '-t', '2', '-c:v', 'libx265', '-x265-params', 'log-level=error:pools=1', '-profile:v', 'main', '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p', fixture]);
+fs.copyFileSync(fileURLToPath(new URL('../tests/fixtures/media/silent-hevc.mp4', import.meta.url)), fixture);
 const fake = path.join(dir, 'ytdlp.mjs');
 fs.writeFileSync(fake, `import fs from 'node:fs'; const p=process.argv[process.argv.indexOf('-o')+1].replace('%(ext)s','mp4'); fs.copyFileSync(${JSON.stringify(fixture)},p); fs.writeFileSync(p.replace(/mp4$/, 'info.json'), JSON.stringify({title:'fixture'}));`);
 process.env.YTDLP_BIN = process.execPath;
@@ -49,6 +49,14 @@ for (const [label, metadata, allowed] of [
   ['unknown', { post: media(undefined) }, false],
   ['neighbor', { post: { ...media(false), code: 'neighbor' } }, false],
   ['quote', { post: { ...media(true), video_versions: [], quoted_post: media(false) } }, false],
+  ['silent carousel', { post: { code: 'Dbt7f55kwAc', media_type: 8, carousel_media: [{ ...media(false), code: 'child' }] } }, true],
+  ['silent quoted attachment', { post: { code: 'Dbt7f55kwAc', media_type: 19, text_post_app_info: { share_info: { quoted_attachment_post: { ...media(false), code: 'child' } } } } }, true],
+  ['silent inline media', { post: { code: 'Dbt7f55kwAc', media_type: 19, text_post_app_info: { linked_inline_media: { ...media(false), code: 'child' } } } }, true],
+  ['audible carousel', { post: { code: 'Dbt7f55kwAc', media_type: 8, carousel_media: [{ ...media(true), code: 'child' }] } }, false],
+  ['related post', { post: { code: 'Dbt7f55kwAc', media_type: 8, relatedPosts: [{ ...media(false), code: 'child' }] } }, false],
+  ['type 19 quote', { post: { code: 'Dbt7f55kwAc', media_type: 19, quoted_post: { ...media(false), code: 'child' } } }, false],
+  ['conflicting children', { post: { code: 'Dbt7f55kwAc', media_type: 8, carousel_media: [{ ...media(false), code: 'child' }, { ...media(true), code: 'child2' }] } }, false],
+  ['unknown child audio', { post: { code: 'Dbt7f55kwAc', media_type: 8, carousel_media: [{ ...media(undefined), code: 'child' }] } }, false],
   ['wrong-domain', { post: media(false) }, false],
 ]) {
   test(label, async () => {

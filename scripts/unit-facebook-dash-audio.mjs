@@ -96,16 +96,20 @@ try {
   fs.rmSync(fixtureDir, { recursive: true, force: true });
 }
 
-const { execFileSync } = await import('node:child_process');
-const { pathToFileURL } = await import('node:url');
+const { fileURLToPath, pathToFileURL } = await import('node:url');
+const mediaFixture = name => fileURLToPath(new URL(`../tests/fixtures/media/${name}`, import.meta.url));
 const hashDir = fs.mkdtempSync(path.join(os.tmpdir(), 'facebook-hash-'));
 let browser;
 try {
-  const fixture = path.join(hashDir, 'fixture.mp4');
-  const other = path.join(hashDir, 'other.mp4');
-  for (const [file, filter] of [[fixture, "nullsrc=size=320x240:rate=10,geq=r='128+100*sin(X*0.19)*cos(Y*0.17)':g='128+100*sin(X*0.21)*cos(Y*0.23)':b='128+100*sin(X*0.27)*cos(Y*0.13)'"], [other, 'smptebars=size=320x240:rate=10']]) {
-    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', filter, '-t', '5', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', file]);
-  }
+  const fixture = mediaFixture('pattern.mp4');
+  const other = mediaFixture('bars.mp4');
+  const untagged = mediaFixture('av1-untagged.mp4');
+  const reserved = mediaFixture('av1-reserved-primaries.mp4');
+  const originalHash = await computeFrameHash(untagged, 0.5);
+  const reservedHash = await computeFrameHash(reserved, 0.5);
+  assert.ok(originalHash && reservedHash, 'Reserved primaries and untagged video must both produce a hash');
+  assert.equal(reservedHash, originalHash, 'Reserved primaries must not change the frame hash');
+  console.log('Reserved primaries frame hash matches untagged video');
   const targetUrl = 'https://www.facebook.com/reel/1823941573071286/';
   const candidateUrl = 'https://video.example.fbcdn.net/fixture.mp4';
   const targetHtml = hydration('AVAILABLE_BUT_MUTED', [{ ...video, base_url: candidateUrl, width: 320, height: 240 }]);
@@ -155,11 +159,8 @@ try {
     assert.ok(distance(target.frameHash, different) > FRAME_HASH_MAX_DISTANCE, `different video at ${time}s must reject`);
   }
   // Fine texture and a second encoding expose different resampling paths.
-  const textured = path.join(hashDir, 'textured.mp4');
-  const recompressed = path.join(hashDir, 'recompressed.mp4');
-  const texture = "nullsrc=size=320x240:rate=10,geq=r='128+50*sin(X*0.025)*cos(Y*0.035)+45*sin(X*0.41)*cos(Y*0.37)+35*sin(X*1.7+Y*1.3)':g='128+50*sin(X*0.025)*cos(Y*0.035)+45*sin(X*0.41)*cos(Y*0.37)+35*sin(X*1.7+Y*1.3)':b='128+50*sin(X*0.025)*cos(Y*0.035)+45*sin(X*0.41)*cos(Y*0.37)+35*sin(X*1.7+Y*1.3)'";
-  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', texture, '-t', '2', '-c:v', 'libx264', '-crf', '16', '-pix_fmt', 'yuv420p', textured]);
-  execFileSync('ffmpeg', ['-v', 'error', '-i', textured, '-c:v', 'libx264', '-crf', '22', '-pix_fmt', 'yuv420p', recompressed]);
+  const textured = mediaFixture('textured.mp4');
+  const recompressed = mediaFixture('textured-recompressed.mp4');
   await page.goto(pathToFileURL(textured).href);
   await page.waitForFunction(() => document.querySelector('video')?.readyState >= 2);
   const texturedTarget = await captureTargetFingerprint(page, 0.5);
@@ -171,9 +172,7 @@ try {
   assert.ok(distance(texturedTarget.frameHash, unrelatedCandidate) > FRAME_HASH_MAX_DISTANCE, 'unrelated video must reject');
   // Scene cut between sample frames: rate 4 puts pattern frames at 0, 0.25, 0.5 and bars at 0.75.
   // A browser at currentTime 0.6 shows the 0.5 pattern frame; the candidate hash must match it.
-  const cut = path.join(hashDir, 'cut.mp4');
-  const pattern = "nullsrc=size=320x240:rate=4,geq=r='128+100*sin(X*0.19)*cos(Y*0.17)':g='128+100*sin(X*0.21)*cos(Y*0.23)':b='128+100*sin(X*0.27)*cos(Y*0.13)'";
-  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-t', '0.75', '-i', pattern, '-f', 'lavfi', '-t', '1', '-i', 'smptebars=size=320x240:rate=4', '-filter_complex', '[0:v][1:v]concat=n=2:v=1[v]', '-map', '[v]', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', cut]);
+  const cut = mediaFixture('scene-cut.mp4');
   const shown = await computeFrameHash(cut, 0.6);
   const before = await computeFrameHash(cut, 0.5);
   const after = await computeFrameHash(cut, 0.75);

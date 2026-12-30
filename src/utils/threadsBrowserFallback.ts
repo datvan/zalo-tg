@@ -31,6 +31,7 @@ export function threadsSourceAudio(scripts: readonly string[], postUrl: string, 
   } catch { return undefined; }
   if (!shortcode) return undefined;
   const matches: Array<{ id: string; audio: boolean | undefined; ownsVideo: boolean }> = [];
+  const childMatches: Array<boolean | undefined> = [];
   const visit = (value: unknown): void => {
     if (!value || typeof value !== 'object') return;
     if (Array.isArray(value)) { value.forEach(visit); return; }
@@ -47,14 +48,34 @@ export function threadsSourceAudio(scripts: readonly string[], postUrl: string, 
       const info = item.text_post_app_info as { share_info?: { reposted_post?: unknown } } | undefined;
       matches.push({ id: id && (fullId === id || fullId.startsWith(`${id}_`)) && !info?.share_info?.reposted_post ? id : '', audio: typeof item.has_audio === 'boolean' ? item.has_audio : undefined, ownsVideo });
     }
+    if (item.code === shortcode && item.media_type !== 2) {
+      const info = item.text_post_app_info as { share_info?: { quoted_attachment_post?: unknown }; linked_inline_media?: unknown } | undefined;
+      const candidates = [
+        ...(Array.isArray(item.carousel_media) ? item.carousel_media : []),
+        info?.share_info?.quoted_attachment_post,
+        info?.linked_inline_media,
+      ];
+      for (const candidate of candidates) {
+        if (!candidate || typeof candidate !== 'object') continue;
+        const media = candidate as Record<string, unknown>;
+        if (media.media_type !== 2 || !Array.isArray(media.video_versions)) continue;
+        if (media.video_versions.some(version => version && typeof version === 'object' && (version as Record<string, unknown>).url === selectedVideo)) {
+          childMatches.push(typeof media.has_audio === 'boolean' ? media.has_audio : undefined);
+        }
+      }
+    }
     for (const [key, child] of Object.entries(item)) {
-      if (!['quoted_post', 'quoted_attachment_post', 'reposted_post'].includes(key)) visit(child);
+      if (!['quoted_post', 'quoted_attachment_post', 'reposted_post', 'relatedPosts', 'carousel_media', 'linked_inline_media'].includes(key)) visit(child);
     }
   };
   for (const script of scripts) {
     try { visit(JSON.parse(script)); } catch { /* Ignore non-JSON scripts. */ }
   }
-  if (!matches.length || matches.some(match => !match.id || !match.ownsVideo || match.audio === undefined)) return undefined;
+  if (!matches.length) {
+    if (!childMatches.length || childMatches.some(audio => audio === undefined)) return undefined;
+    return childMatches.every(audio => audio === childMatches[0]) ? childMatches[0] : undefined;
+  }
+  if (matches.some(match => !match.id || !match.ownsVideo || match.audio === undefined)) return undefined;
   const first = matches[0];
   return matches.every(match => match.id === first.id && match.audio === first.audio) ? first.audio : undefined;
 }
