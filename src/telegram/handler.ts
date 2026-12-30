@@ -5,7 +5,8 @@ import { createReadStream } from 'fs';
 import type { ZaloAPI } from '../zalo/types.js';
 import { store, msgStore, userCache, friendsCache, sentMsgStore, pollStore, mediaGroupStore, type ZaloQuoteData } from '../store.js';
 import { tgBot } from './bot.js';
-import { config } from '../config.js';
+import { downloadViaMtproto } from './mtproto.js';
+import { TG_STANDARD_FILE_LIMIT, config } from '../config.js';
 import { downloadToTemp, cleanTemp, convertToM4a, convertToMp4, convertTgsToMp4 } from '../utils/media.js';
 import { extractSocialVideoUrls, enqueueSocialVideo, withUploadTimeout } from '../utils/socialVideo.js';
 import { rememberSelfVideoCaption, rememberSelfVideoMessage, rememberSelfVideoUrl } from '../utils/selfVideoCaption.js';
@@ -764,7 +765,8 @@ export function setupTelegramHandler(
       const api = currentApi;
 
       // helper: download TG file → send via uploadAttachment → cleanup
-      const TG_FILE_LIMIT = 20 * 1024 * 1024; // 20 MB — Telegram Bot API hard limit
+      const TG_FILE_LIMIT = config.telegram.fileLimitBytes; // 20 MB standard Bot API, 2000 MB Local Bot API or MTProto
+      const TG_FILE_LIMIT_MB = Math.round(TG_FILE_LIMIT / 1024 / 1024);
       const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
       const withRetry = async <T>(label: string, fn: () => Promise<T>, attempts = 5): Promise<T> => {
         let lastErr: unknown;
@@ -786,8 +788,36 @@ export function setupTelegramHandler(
         const sizeMb = sizeBytes ? ` (${(sizeBytes / 1024 / 1024).toFixed(1)} MB)` : '';
         await notifyError(
           `sendAttachment(${filename})`,
-          new Error(`File${sizeMb} vượt giới hạn 20 MB của Telegram Bot API — không thể tải xuống`),
+          new Error(`File${sizeMb} vượt giới hạn ${TG_FILE_LIMIT_MB} MB của Telegram — không thể tải xuống`),
         );
+      };
+      const downloadTelegramFile = async (
+        fileId: string,
+        filename: string,
+        fileSize?: number,
+      ): Promise<string | null> => {
+        if (fileSize !== undefined && fileSize > TG_FILE_LIMIT) {
+          await notifyTooBig(filename, fileSize);
+          return null;
+        }
+        if (!config.telegram.localServer && config.telegram.mtprotoEnabled && fileSize !== undefined && fileSize > TG_STANDARD_FILE_LIMIT) {
+          return withRetry('mtprotoDownload', () => downloadViaMtproto(fileId, filename, fileSize), 3);
+        }
+        let fileLink: URL;
+        try {
+          fileLink = await getFileLinkWithRetry(fileId);
+        } catch (err: unknown) {
+          const isTooBig = err instanceof Error && err.message.includes('file is too big');
+          if (isTooBig) {
+            if (config.telegram.mtprotoEnabled && !config.telegram.localServer) {
+              return withRetry('mtprotoDownload', () => downloadViaMtproto(fileId, filename, fileSize), 3);
+            }
+            await notifyTooBig(filename, fileSize);
+            return null;
+          }
+          throw err;
+        }
+        return downloadToTempWithRetry(fileLink.toString(), filename);
       };
 
       const sendNativeVideoAttachment = async (
@@ -796,19 +826,8 @@ export function setupTelegramHandler(
         fileSize?: number,
         caption?: string,
       ) => {
-        if (fileSize !== undefined && fileSize > TG_FILE_LIMIT) {
-          await notifyTooBig(filename, fileSize);
-          return;
-        }
-        let fileLink: URL;
-        try {
-          fileLink = await getFileLinkWithRetry(fileId);
-        } catch (err: unknown) {
-          const isTooBig = err instanceof Error && err.message.includes('file is too big');
-          if (isTooBig) { await notifyTooBig(filename, fileSize); return; }
-          throw err;
-        }
-        const localPath = await downloadToTempWithRetry(fileLink.toString(), filename);
+        const localPath = await downloadTelegramFile(fileId, filename, fileSize);
+        if (!localPath) return;
         try {
           const withVideoTimeout = async <T>(label: string, p: Promise<T>, timeoutMs = 180_000): Promise<T> => {
             let timer: NodeJS.Timeout | undefined;
@@ -860,25 +879,13 @@ export function setupTelegramHandler(
         caption?: string,
         captionMentions?: Array<{ pos: number; uid: string; len: number }>,
       ) => {
-        // Telegram Bot API cannot download files > 20 MB
-        if (fileSize !== undefined && fileSize > TG_FILE_LIMIT) {
-          await notifyTooBig(filename, fileSize);
-          return;
-        }
         // Pass Zalo quote if the TG message is a reply to a forwarded Zalo message
         const replyToMsgId = 'reply_to_message' in msg
           ? (msg as { reply_to_message?: { message_id: number } }).reply_to_message?.message_id
           : undefined;
         const zaloQuote = replyToMsgId !== undefined ? msgStore.getQuote(replyToMsgId) : undefined;
-        let fileLink: URL;
-        try {
-          fileLink = await getFileLinkWithRetry(fileId);
-        } catch (err: unknown) {
-          const isTooBig = err instanceof Error && err.message.includes('file is too big');
-          if (isTooBig) { await notifyTooBig(filename, fileSize); return; }
-          throw err;
-        }
-        const localPath = await downloadToTempWithRetry(fileLink.toString(), filename);
+        const localPath = await downloadTelegramFile(fileId, filename, fileSize);
+        if (!localPath) return;
         try {
           console.log(`[TG→Zalo] Sending ${filename} → zaloId=${zaloId} type=${threadType}`);
           const withTimeout = <T>(p: Promise<T>) => Promise.race([
@@ -959,11 +966,12 @@ export function setupTelegramHandler(
         const localPaths: string[] = [];
         try {
           for (const item of items) {
-            if ((item.fileSize ?? 0) > 20 * 1024 * 1024) continue; // skip oversized
-            let fileLink: URL;
-            try { fileLink = await withRetry('getFileLink', () => tgBot.telegram.getFileLink(item.fileId)); }
-            catch { continue; }
-            localPaths.push(await downloadToTempWithRetry(fileLink.toString(), item.fname));
+            try {
+              const localPath = await downloadTelegramFile(item.fileId, item.fname, item.fileSize);
+              if (localPath) localPaths.push(localPath);
+            } catch (err) {
+              await notifyError(`downloadTelegramFile(${item.fname})`, err);
+            }
           }
           if (localPaths.length === 0) return;
           const sendResult = await api.sendMessage(
@@ -1048,20 +1056,9 @@ export function setupTelegramHandler(
       }
 
       if ('voice' in msg && msg.voice) {
-        // Telegram voice notes are always small (<1 min OGG Opus), well under 20 MB
-        if ((msg.voice.file_size ?? 0) > TG_FILE_LIMIT) {
-          await notifyTooBig(`voice_${Date.now()}.ogg`, msg.voice.file_size);
-          return;
-        }
         // Download OGG from TG, convert to M4A, upload to Zalo, send as voice bubble
-        let fileLink: URL;
-        try { fileLink = await getFileLinkWithRetry(msg.voice.file_id); }
-        catch (err: unknown) {
-          const isTooBig = err instanceof Error && err.message.includes('file is too big');
-          if (isTooBig) { await notifyTooBig(`voice_${Date.now()}.ogg`, msg.voice.file_size); return; }
-          throw err;
-        }
-        const oggPath  = await downloadToTempWithRetry(fileLink.toString(), `voice_${Date.now()}.ogg`);
+        const oggPath = await downloadTelegramFile(msg.voice.file_id, `voice_${Date.now()}.ogg`, msg.voice.file_size);
+        if (!oggPath) return;
         let m4aPath: string | undefined;
         try {
           m4aPath = await convertToM4a(oggPath);
@@ -1099,18 +1096,8 @@ export function setupTelegramHandler(
         // Telegram video stickers are WEBM. Zalo treats WEBM poorly, so convert
         // to MP4 and upload as a video/document attachment to preserve motion.
         if (sticker.is_video) {
-          if ((sticker.file_size ?? 0) > TG_FILE_LIMIT) {
-            await notifyTooBig(`sticker_${Date.now()}.webm`, sticker.file_size);
-            return;
-          }
-          let fileLink: URL;
-          try { fileLink = await getFileLinkWithRetry(sticker.file_id); }
-          catch (err: unknown) {
-            const isTooBig = err instanceof Error && err.message.includes('file is too big');
-            if (isTooBig) { await notifyTooBig(`sticker_${Date.now()}.webm`, sticker.file_size); return; }
-            throw err;
-          }
-          const webmPath = await downloadToTempWithRetry(fileLink.toString(), `sticker_${Date.now()}.webm`);
+          const webmPath = await downloadTelegramFile(sticker.file_id, `sticker_${Date.now()}.webm`, sticker.file_size);
+          if (!webmPath) return;
           let mp4Path: string | undefined;
           try {
             mp4Path = await convertToMp4(webmPath);
@@ -1155,18 +1142,8 @@ export function setupTelegramHandler(
         // Telegram animated stickers are TGS/Lottie. Render to MP4 and send as
         // native Zalo video to preserve motion.
         if (sticker.is_animated) {
-          if ((sticker.file_size ?? 0) > TG_FILE_LIMIT) {
-            await notifyTooBig(`sticker_${Date.now()}.tgs`, sticker.file_size);
-            return;
-          }
-          let fileLink: URL;
-          try { fileLink = await getFileLinkWithRetry(sticker.file_id); }
-          catch (err: unknown) {
-            const isTooBig = err instanceof Error && err.message.includes('file is too big');
-            if (isTooBig) { await notifyTooBig(`sticker_${Date.now()}.tgs`, sticker.file_size); return; }
-            throw err;
-          }
-          const tgsPath = await downloadToTempWithRetry(fileLink.toString(), `sticker_${Date.now()}.tgs`);
+          const tgsPath = await downloadTelegramFile(sticker.file_id, `sticker_${Date.now()}.tgs`, sticker.file_size);
+          if (!tgsPath) return;
           let mp4Path: string | undefined;
           try {
             mp4Path = await convertTgsToMp4(tgsPath);

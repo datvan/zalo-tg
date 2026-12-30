@@ -111,8 +111,8 @@ Open [.env.example](.env.example) for the full template. Complete configuration 
 | `ZALO_EXCLUDE_THREADS` | empty | app | Comma-separated threads to never mirror: `type:id` (type `0`=DM, `1`=group); bare ids count as groups. Their messages, reactions and recalls are ignored entirely. |
 | `LOCAL_BOT_API` | `0` | app | `1` sends Telegram Bot API calls to `TG_LOCAL_SERVER`; `0` uses official `api.telegram.org`. |
 | `TG_LOCAL_SERVER` | `http://127.0.0.1:8081` | app / Compose override | Local Bot API endpoint. Required only when `LOCAL_BOT_API=1`; Compose overrides it to `http://telegram-bot-api:8081`. |
-| `TG_API_ID` | empty | Docker Compose | Telegram API ID for the `telegram-bot-api` container; get it from my.telegram.org. |
-| `TG_API_HASH` | empty | Docker Compose | Telegram API hash for the `telegram-bot-api` container. |
+| `TG_API_ID` | empty | app / Docker Compose | Telegram API ID for the app and `telegram-bot-api` container; get it from my.telegram.org. |
+| `TG_API_HASH` | empty | app / Docker Compose | Telegram API hash. When both credentials are set and `LOCAL_BOT_API=0`, the app downloads files over 20 MB via MTProto (up to 2000 MB). The bot session is stored in `data/tg-mtproto.session` by default; keep it secret. |
 | `TG_LOCAL_PORT` | `8081` | Docker Compose | Host port exposed by the local Bot API service. |
 | `TGBOTAPI_DATA_DIR` | `./data/bot-api` | `start-local-api.sh` | Data/log directory for a locally installed `telegram-bot-api` binary. Docker Compose does not use this. |
 | `ZALO_TG_SHARED_TMP_ROOT` | auto | app | Shared temp root for file paths that must be visible to both the bridge and local Bot API. Defaults to `/tmp` in local mode on POSIX, otherwise OS temp. |

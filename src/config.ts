@@ -52,6 +52,24 @@ function excludeThreads(): Record<string, true> {
 }
 
 
+export const TG_STANDARD_FILE_LIMIT = 20 * 1024 * 1024;
+export const TG_LOCAL_FILE_LIMIT = 2000 * 1024 * 1024;
+
+function optionalApiId(): number | null {
+  const raw = process.env.TG_API_ID?.trim();
+  if (!raw) return null;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error('TG_API_ID must be a positive integer');
+  }
+  return value;
+}
+
+function optionalApiHash(): string | null {
+  const raw = process.env.TG_API_HASH?.trim();
+  return raw || null;
+}
+
 function localBotApiServer(): string | null {
   if (!envFlag('LOCAL_BOT_API')) return null;
   const raw = requireEnv('TG_LOCAL_SERVER').replace(/\/+$/, '');
@@ -67,12 +85,21 @@ function localBotApiServer(): string | null {
   return raw;
 }
 
+const localServer = localBotApiServer();
+const apiId = optionalApiId();
+const apiHash = optionalApiHash();
+const mtprotoEnabled = Boolean(apiId && apiHash);
+
 export const config = {
   telegram: {
     token:       requireEnv('TG_TOKEN'),
     groupId:     requireTelegramGroupId(),
     adminUserIds: (process.env.ADMIN_USER_IDS ?? '').split(',').map(s => Number(s.trim())).filter(Number.isSafeInteger),
-    localServer: localBotApiServer(),
+    localServer,
+    apiId,
+    apiHash,
+    mtprotoEnabled,
+    fileLimitBytes: (localServer || mtprotoEnabled) ? TG_LOCAL_FILE_LIMIT : TG_STANDARD_FILE_LIMIT,
   },
   zalo: {
     credentialsPath: resolvePath(process.env.ZALO_CREDENTIALS_PATH, 'credentials.json'),
